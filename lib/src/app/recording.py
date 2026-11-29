@@ -101,6 +101,11 @@ class RecordingMixin:
             if not self._start_settled.wait(timeout=5.0):
                 log("[WARN] Recording start still settling; stopping capture anyway")
 
+    def _cancel_deferred_realtime_capture(self):
+        deferred = getattr(self, '_deferred_realtime_capture', None)
+        if deferred is not None:
+            deferred.cancel()
+
     def _start_recording(self, language_override=None):
         """Start voice recording
         
@@ -112,15 +117,20 @@ class RecordingMixin:
         # concurrent toggle never sees is_recording=True for a start that
         # gets blocked (and stops a recording that never began)
         wake_model = False
+        deferred = None
+        confirm_on_worker = False
         with self._recording_lock:
-            if self.is_recording:
+            if self.is_recording or self._playback_shutdown:
                 return
             # The idle timer unloaded the model: record now, load meanwhile.
             # The transcription waits for the load (_await_model_wake).
             asleep = getattr(self, '_model_idle_unloaded', False)
+            previous_deferred = getattr(self, '_deferred_realtime_capture', None)
             if self.text_injector.stream_busy():
                 blocked = 'text-delivery'
-            elif self._recording_starting:
+            elif self._recording_starting or (
+                    previous_deferred is not None
+                    and (previous_deferred.connecting or self._recording_finalizing.is_set())):
                 # A stopped start is still releasing capture; refuse until it settles.
                 blocked = 'starting'
             elif self._model_initializing:
@@ -139,6 +149,11 @@ class RecordingMixin:
                 blocked = 'realtime-busy'
             else:
                 blocked = None
+                backend = normalize_backend(self.config.get_setting('transcription_backend', 'pywhispercpp'))
+                if (backend == 'realtime-ws'
+                        and self.config.get_setting('recording_mode', 'toggle') == 'push_to_talk'):
+                    deferred = self.whisper_manager.prepare_deferred_realtime_capture()
+                self._deferred_realtime_capture = deferred
                 # Set flag immediately to prevent duplicate starts
                 self.is_recording = True
                 self._recording_starting = True
@@ -232,88 +247,68 @@ class RecordingMixin:
             log("[CONTROL] Recording blocked: model is unloaded. Run: hyprwhspr model reload")
             return
 
-        try:
-            self._clear_mic_osd_preview_text()
+        def finish_start():
+            with self._recording_lock:
+                self._recording_starting = False
+                self._start_settled.set()
 
-            # Clear zero-volume signal file when starting a new recording
-            # This allows waybar to recover immediately on successful start
-            self._clear_zero_volume_signal()
-            
-            # Write recording status to file for tray script
-            self._write_recording_status(True)
+        def wait_for_callbacks(delay):
+            if deferred is not None:
+                deferred.capture_released.wait(delay)
+            else:
+                time.sleep(delay)
 
-            # Apply this recording's language override, or restore the configured one
-            self.whisper_manager.update_realtime_language(language_override)
-            
-            # Check if using realtime-ws backend and get streaming callback
-            streaming_callback = self.whisper_manager.get_realtime_streaming_callback()
-            backend = normalize_backend(self.config.get_setting('transcription_backend', 'pywhispercpp'))
-            if backend == 'realtime-ws' and streaming_callback is None:
-                # Fail fast: realtime-ws requires an active streaming callback (and a connected client)
+        # Helper function to verify stream is working and play sound
+        def verify_and_play_sound():
+            """Wait for callbacks and play sound if stream works"""
+            start_time = time.monotonic()
+            while time.monotonic() - start_time < 1.5:  # Wait up to 1.5s
                 with self._recording_lock:
-                    self.is_recording = False
-                self._write_recording_status(False)
-                self._release_blocked_capture()
-                self._hide_mic_osd()
-                self._stop_audio_level_monitoring()
-                self._notify_zero_volume(
-                    self._realtime_unavailable_message(),
-                    log_level="ERROR",
-                )
-                # Restore audio if it was ducked or paused
-                self._restore_recording_playback(session)
-                return
-            if streaming_callback is not None:
-                self._open_live_typing()
-            
-            # Helper function to verify stream is working and play sound
-            def verify_and_play_sound():
-                """Wait for callbacks and play sound if stream works"""
-                import time
-                start_time = time.monotonic()
-                while time.monotonic() - start_time < 1.5:  # Wait up to 1.5s
-                    with self._recording_lock:
-                        if not self.is_recording or self._playback_shutdown:
-                            return None
-                    # Read frames_since_start with lock held to avoid data race
-                    with self.audio_capture.lock:
-                        frames_count = self.audio_capture.frames_since_start
-                    if frames_count > 0:
-                        # At least one callback received - stream is working
-                        self.audio_manager.play_start_sound()
-                        return True
-                    time.sleep(0.05)
-                # No callbacks received - stream likely broken (will be handled by caller)
-                return False
-            
-            # Helper function to verify stream continues working after initial check
-            def verify_stream_stable():
-                """Verify stream continues receiving callbacks after initial verification"""
-                import time
-                initial_frames = 0
+                    if not self.is_recording or self._playback_shutdown:
+                        return None
+                # Read frames_since_start with lock held to avoid data race
                 with self.audio_capture.lock:
-                    initial_frames = self.audio_capture.frames_since_start
-                
-                # Wait a bit more to ensure stream is stable
-                time.sleep(0.2)
-                
-                with self.audio_capture.lock:
-                    current_frames = self.audio_capture.frames_since_start
-                    # Stream should have received more callbacks if it's stable
-                    return current_frames > initial_frames
-            
-            def abandon_start():
-                # Stop/cancel wait for this start to settle and then own capture
-                # teardown (and the audio). Shutdown may already have stopped
-                # capture before it opened here, so release it ourselves.
-                if self._playback_shutdown:
-                    self.audio_capture.stop_recording()
+                    frames_count = self.audio_capture.frames_since_start
+                if frames_count > 0:
+                    # At least one callback received - stream is working
+                    self.audio_manager.play_start_sound()
+                    return True
+                wait_for_callbacks(0.05)
+            # No callbacks received - stream likely broken (will be handled by caller)
+            return False
 
-            # Start audio capture (with streaming callback for realtime-ws)
+        # Helper function to verify stream continues working after initial check
+        def verify_stream_stable():
+            """Verify stream continues receiving callbacks after initial verification"""
+            initial_frames = 0
+            with self.audio_capture.lock:
+                initial_frames = self.audio_capture.frames_since_start
+
+            # Wait a bit more to ensure stream is stable
+            wait_for_callbacks(0.2)
+
+            with self.audio_capture.lock:
+                current_frames = self.audio_capture.frames_since_start
+                # Stream should have received more callbacks if it's stable
+                return current_frames > initial_frames
+
+        def abandon_start():
+            # Stop/cancel wait for this start to settle and then own capture
+            # teardown (and the audio). Shutdown may already have stopped
+            # capture before it opened here, so release it ourselves.
+            if self._playback_shutdown:
+                self.audio_capture.stop_recording()
+
+        def start_capture():
+            if not self.audio_capture.start_recording(streaming_callback=streaming_callback):
+                raise RuntimeError("start_recording() returned False")
+
+        def confirm_capture():
             try:
-                if not self.audio_capture.start_recording(streaming_callback=streaming_callback):
-                    raise RuntimeError("start_recording() returned False")
-                
+                if deferred is None:
+                    start_capture()
+                else:
+                    self._start_owner = threading.get_ident()
                 # Verify stream is working before playing sound
                 verified = verify_and_play_sound()
                 if verified is None:
@@ -321,6 +316,8 @@ class RecordingMixin:
                     return
                 if not verified:
                     # Stream broken - stop recording (thread will clean up stream)
+                    if deferred is not None:
+                        deferred.cancel()
                     self.audio_capture.stop_recording()
                     self._cancel_live_typing()
 
@@ -329,7 +326,7 @@ class RecordingMixin:
                         self.is_recording = False
                     self._write_recording_status(False)
                     self._release_blocked_capture()
-                    
+
                     # Hide mic-osd visualization
                     self._hide_mic_osd()
 
@@ -354,7 +351,7 @@ class RecordingMixin:
                     if not getattr(self, '_model_waking', False):
                         # The load ended while the notice went up
                         self._settle_model_wait()
-                
+
                 # Additional stability check - verify stream continues working
                 stable = verify_stream_stable()
                 with self._recording_lock:
@@ -365,13 +362,15 @@ class RecordingMixin:
                     return
                 if not stable:
                     # Stream stopped working shortly after starting
+                    if deferred is not None:
+                        deferred.cancel()
                     self.audio_capture.stop_recording()
                     self._cancel_live_typing()
                     with self._recording_lock:
                         self.is_recording = False
                     self._write_recording_status(False)
                     self._release_blocked_capture()
-                    
+
                     # Hide mic-osd visualization
                     self._hide_mic_osd()
 
@@ -382,7 +381,7 @@ class RecordingMixin:
                     # Restore audio if it was ducked or paused
                     self._restore_recording_playback(session)
                     return
-                
+
                 with self._recording_lock:
                     if not self.is_recording or self._playback_shutdown:
                         return
@@ -395,10 +394,10 @@ class RecordingMixin:
                 if self._background_recovery_needed.is_set():
                     log("[HEALTH] Recording succeeded - canceling background recovery")
                     self._background_recovery_needed.clear()
-                
+
                 # Stream is working and stable - start monitoring
                 self._start_audio_level_monitoring()
-                    
+
             except Exception as e:
                 log(f"[ERROR] Failed to start recording: {e}")
 
@@ -406,7 +405,10 @@ class RecordingMixin:
                 self._hide_mic_osd()
                 self._stop_audio_level_monitoring()
 
-                self.whisper_manager.close_realtime_connection("recording start failure")
+                if deferred is not None:
+                    deferred.cancel()
+                else:
+                    self.whisper_manager.close_realtime_connection("recording start failure")
                 self._cancel_live_typing()
 
                 # Stop recording (will clean up if thread started)
@@ -428,6 +430,61 @@ class RecordingMixin:
                 # Restore audio if it was ducked or paused
                 self._restore_recording_playback(session)
                 return
+            finally:
+                if deferred is not None:
+                    finish_start()
+
+
+        try:
+            self._clear_mic_osd_preview_text()
+
+            # Clear zero-volume signal file when starting a new recording
+            # This allows waybar to recover immediately on successful start
+            self._clear_zero_volume_signal()
+
+            # Write recording status to file for tray script
+            self._write_recording_status(True)
+
+            # Apply this recording's language override, or restore the configured one
+            self.whisper_manager.update_realtime_language(language_override)
+
+            # Check if using realtime-ws backend and get streaming callback
+            streaming_callback = (deferred if deferred is not None
+                                  else self.whisper_manager.get_realtime_streaming_callback())
+            if backend == 'realtime-ws' and streaming_callback is None:
+                # Fail fast: realtime-ws requires an active streaming callback (and a connected client)
+                with self._recording_lock:
+                    self.is_recording = False
+                self._write_recording_status(False)
+                self._release_blocked_capture()
+                self._hide_mic_osd()
+                self._stop_audio_level_monitoring()
+                self._notify_zero_volume(
+                    self._realtime_unavailable_message(),
+                    log_level="ERROR",
+                )
+                # Restore audio if it was ducked or paused
+                self._restore_recording_playback(session)
+                return
+            if streaming_callback is not None:
+                self._open_live_typing()
+
+            if deferred is None:
+                confirm_capture()
+            else:
+                if deferred.capture_released.is_set():
+                    return
+                start_capture()
+                deferred.start()
+                # Leave the FIFO free to handle key-up while the microphone
+                # confirms its first frame and the provider reconnects.
+                self._start_owner = None
+                confirm_on_worker = True
+                try:
+                    threading.Thread(target=confirm_capture, name="RecordingConfirm", daemon=True).start()
+                except RuntimeError:
+                    confirm_on_worker = False
+                    raise
 
         except Exception as e:
             log(f"[ERROR] Failed to start recording: {e}")
@@ -436,7 +493,11 @@ class RecordingMixin:
             self._hide_mic_osd()
             self._stop_audio_level_monitoring()
 
-            self.whisper_manager.close_realtime_connection("recording start failure")
+            if deferred is not None:
+                deferred.cancel()
+                self.audio_capture.stop_recording()
+            else:
+                self.whisper_manager.close_realtime_connection("recording start failure")
             self._cancel_live_typing()
 
             with self._recording_lock:
@@ -450,9 +511,8 @@ class RecordingMixin:
             self._restore_recording_playback(session)
 
         finally:
-            with self._recording_lock:
-                self._recording_starting = False
-            self._start_settled.set()
+            if not confirm_on_worker:
+                finish_start()
 
     # ------------------------ Live typing ------------------------
 
@@ -507,8 +567,13 @@ class RecordingMixin:
             self._mark_delivery_healthy()
         return outcome
 
-    def _cleanup_recording_state(self, session=None):
+    def _cleanup_recording_state(self, session=None, deferred=None):
         """Best-effort cleanup after any recording ends. Safe to call multiple times."""
+        if deferred is not None:
+            was_ready = deferred.cancel()
+            self._wait_for_start_settled()
+            if was_ready:
+                self.whisper_manager.discard_realtime_audio()
         self._cancel_live_typing()
         session = session if session is not None else self._recording_session
         # Release recording state and capture clients before teardown can block.
@@ -546,13 +611,14 @@ class RecordingMixin:
             if not self.is_recording:
                 return
             session = self._recording_session
+            deferred = getattr(self, '_deferred_realtime_capture', None)
             self.is_recording = False
             self._current_language_override = None  # Clear language override on error
             self._ptt_reset()
 
         log("[MUTE] Recording cancelled - microphone returned silence for 1 second")
 
-        self._cleanup_recording_state(session)
+        self._cleanup_recording_state(session, deferred)
         try:
             self._wait_for_start_settled()
             self.audio_capture.stop_recording()
@@ -584,17 +650,19 @@ class RecordingMixin:
                     or self.audio_capture.is_recording):
                 return
             session = self._recording_session
+            deferred = getattr(self, '_deferred_realtime_capture', None)
             self.is_recording = False
             self._current_language_override = None
             self._ptt_reset()
 
         log("[RECOVERY] Recording discarded - audio server restarted")
 
-        self._cleanup_recording_state(session)
+        self._cleanup_recording_state(session, deferred)
         try:
             self._wait_for_start_settled()
             self.audio_capture.stop_recording()
-            self.whisper_manager.discard_realtime_audio()
+            if deferred is None:
+                self.whisper_manager.discard_realtime_audio()
             self.audio_manager.play_error_sound()
             self._notify_user("hyprwhspr", "Audio server restarted — recording discarded", "normal")
         except Exception as e:
@@ -606,13 +674,14 @@ class RecordingMixin:
             if not self.is_recording:
                 return
             session = self._recording_session
+            deferred = getattr(self, '_deferred_realtime_capture', None)
             self.is_recording = False
             self._current_language_override = None
             self._ptt_reset()
 
         log("Recording cancelled (discarded)")
 
-        self._cleanup_recording_state(session)
+        self._cleanup_recording_state(session, deferred)
         try:
             # Stop capture and discard the audio data
             self._wait_for_start_settled()
@@ -620,7 +689,8 @@ class RecordingMixin:
 
             # Discard buffered realtime audio but keep the WebSocket alive so the
             # next recording starts without paying a fresh handshake
-            self.whisper_manager.discard_realtime_audio()
+            if deferred is None:
+                self.whisper_manager.discard_realtime_audio()
 
             self.audio_manager.play_error_sound()
         except Exception as e:
@@ -691,10 +761,17 @@ class RecordingMixin:
             self.is_recording = False
             self._recording_finalizing.set()
             session = self._recording_session
+            deferred = getattr(self, '_deferred_realtime_capture', None)
+            if deferred is not None:
+                deferred.capture_released.set()
             self._ptt_reset()
 
         try:
             log("Recording stopped")
+            if deferred is not None:
+                # Let the interrupted confirmation finish before updating the
+                # indicator, so it cannot overwrite the processing state.
+                self._wait_for_start_settled()
 
             # Tear down the auto-stop silence monitor if it was running (toggle/auto modes)
             self._autostop_stop_silence_monitor()
@@ -750,6 +827,11 @@ class RecordingMixin:
                 # Show error state and hide OSD
                 self._show_result_and_hide(False)
                 self._notify_capture("", final=True)
+            elif deferred is not None and not deferred.wait_ready(deferred.BUFFER_SECONDS):
+                self.audio_manager.play_error_sound()
+                self._notify_zero_volume(self._realtime_unavailable_message(), log_level="ERROR")
+                self._show_result_and_hide(False)
+                self._notify_capture("", final=True)
             else:
                 # Valid audio data - process it
                 self.audio_manager.play_stop_sound()
@@ -776,6 +858,8 @@ class RecordingMixin:
                 pass  # Best effort cleanup
         finally:
             # No-op once _process_audio took it; broken/silent streams never get there
+            if deferred is not None:
+                deferred.cancel()
             self._cancel_live_typing()
             self._recording_finalizing.clear()
 

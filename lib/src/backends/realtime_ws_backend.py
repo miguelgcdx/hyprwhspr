@@ -6,6 +6,8 @@ callback; transcribe() then commits the buffered audio and waits for the
 final transcript. The wire protocol comes from realtime_protocols.
 """
 
+from collections import deque
+import threading
 import time
 from typing import Callable, Optional
 
@@ -35,6 +37,98 @@ except ImportError:
     from realtime_protocols import live_text_mode, live_typing_conflict, load_client_class, resolve_protocol
 
 from .base import TranscriptionBackend
+
+
+class DeferredRealtimeCapture:
+    """Hold only this press's first frames while its connection is opening."""
+
+    BUFFER_SECONDS = 2
+
+    def __init__(self, prepare, max_buffer_seconds=BUFFER_SECONDS):
+        self._prepare = prepare
+        self._buffer_seconds = min(self.BUFFER_SECONDS, max_buffer_seconds)
+        self._lock = threading.Lock()
+        self._settled = threading.Event()
+        self._worker = None
+        self.capture_released = threading.Event()
+        self._initial = deque()
+        self._samples = 0
+        self._sample_rate = 16000
+        self._send = None
+        self._discarded = False
+
+    def set_input_sample_rate(self, sample_rate):
+        with self._lock:
+            self._sample_rate = sample_rate
+            if self._send is not None:
+                self._send.set_input_sample_rate(sample_rate)
+
+    def __call__(self, chunk):
+        with self._lock:
+            if self._discarded or self.capture_released.is_set():
+                return
+            if self._send is not None:
+                self._send(chunk)
+            elif self._samples + len(chunk) <= self._buffer_seconds * self._sample_rate:
+                self._initial.append(chunk)
+                self._samples += len(chunk)
+            else:
+                # Report a failed start instead of silently dropping the first words.
+                self._discard_locked()
+
+    def start(self):
+        self._worker = threading.Thread(
+            target=self._connect, name="RecordingRealtimeConnect", daemon=True,
+        )
+        self._worker.start()
+
+    @property
+    def connecting(self):
+        return self._worker is not None and self._worker.is_alive()
+
+    def wait_ready(self, timeout):
+        self._settled.wait(timeout)
+        with self._lock:
+            if self._send is None:
+                self._discard_locked()
+            return self._send is not None
+
+    def cancel(self):
+        self.capture_released.set()
+        with self._lock:
+            was_ready = self._send is not None
+            self._discard_locked()
+            return was_ready
+
+    def _discard_locked(self):
+        self._discarded = True
+        self._initial.clear()
+        self._send = None
+        self._settled.set()
+
+    def _connect(self):
+        try:
+            with self._lock:
+                if self._discarded:
+                    return
+            send = self._prepare()
+            with self._lock:
+                if self._discarded or send is None:
+                    return
+                send.set_input_sample_rate(self._sample_rate)
+                # The callback queues locally. Serialize the backlog and live
+                # frames so the provider gets each chunk once in capture order.
+                for chunk in self._initial:
+                    send(chunk)
+                self._send = send
+        except Exception:
+            log("[REALTIME] Could not prepare the deferred recording")
+        finally:
+            with self._lock:
+                self._initial.clear()
+                if self._send is None:
+                    self._discard_locked()
+                self._settled.set()
 
 
 class RealtimeWsBackend(TranscriptionBackend):
@@ -360,6 +454,14 @@ class RealtimeWsBackend(TranscriptionBackend):
         except Exception as e:
             log(f'[REALTIME] Transcription failed: {e}')
             return ""
+
+    def prepare_deferred_capture(self):
+        client = self._realtime_client
+        if (self.config.get_setting('websocket_provider') == 'elevenlabs'
+                and self.config.get_setting('realtime_mode', 'transcribe') == 'transcribe'
+                and client is not None and not client.connected and not client.busy):
+            return DeferredRealtimeCapture(self.get_streaming_callback, client.max_buffer_seconds)
+        return None
 
     def get_streaming_callback(self) -> Optional[Callable]:
         """
