@@ -27,6 +27,7 @@ class ElevenLabsRealtimeClient(RealtimeAudioClientBase):
 
     LOG_TAG = '[ELEVENLABS]'
     DEFAULT_SAMPLE_RATE = 16000
+    FINAL_SETTLE_SECONDS = 0.15
 
     def __init__(self, mode: str = 'transcribe'):
         """Initialize ElevenLabs realtime client (transcription only; mode is ignored)"""
@@ -299,33 +300,37 @@ class ElevenLabsRealtimeClient(RealtimeAudioClientBase):
 
                 def on_committed_transcript(data):
                     text = data.get('text', '')
-                    print(
-                        f'[ELEVENLABS] Committed transcript ({len(text)} chars)',
-                        flush=True,
-                    )
                     with self.lock:
+                        if self._audio_activity_id == 0:
+                            return  # No audio queued since the recording reset.
                         self._current_transcript = text
                         self._partial_transcript = ''
                         if text and text.strip():
                             self._committed_segments.append(text.strip())
                         self._transcript_generation += 1
                         self._last_transcript_audio_activity_id = self._audio_activity_id
+                    print(
+                        f'[ELEVENLABS] Committed transcript ({len(text)} chars)',
+                        flush=True,
+                    )
                     self._emit_partial_transcript()
                     self._transcript_event.set()
 
                 def on_committed_transcript_with_timestamps(data):
                     text = data.get('text', '')
-                    print(
-                        f'[ELEVENLABS] Committed transcript with timestamps ({len(text)} chars)',
-                        flush=True,
-                    )
                     with self.lock:
+                        if self._audio_activity_id == 0:
+                            return
                         self._current_transcript = text
                         self._partial_transcript = ''
                         if text and text.strip():
                             self._committed_segments.append(text.strip())
                         self._transcript_generation += 1
                         self._last_transcript_audio_activity_id = self._audio_activity_id
+                    print(
+                        f'[ELEVENLABS] Committed transcript with timestamps ({len(text)} chars)',
+                        flush=True,
+                    )
                     self._emit_partial_transcript()
                     self._transcript_event.set()
 
@@ -562,43 +567,21 @@ class ElevenLabsRealtimeClient(RealtimeAudioClientBase):
             except Exception as e:
                 print(f'[ELEVENLABS] Failed to send commit: {e}', flush=True)
 
-            # Wait for transcript
-            deadline = time.time() + max(0.0, timeout)
-            while time.time() < deadline:
-                remaining = max(0.0, deadline - time.time())
-                if not self._transcript_event.wait(timeout=remaining):
-                    break
-
+            deadline = time.monotonic() + max(0.0, timeout)
+            settle_deadline = None
+            while True:
                 with self.lock:
-                    # Prefer a transcript that is newer than what we had when we stopped.
-                    if self._transcript_generation > existing_generation:
-                        # "Settle" briefly: ElevenLabs may emit one more committed update shortly after stop
-                        # (often where punctuation gets finalized). We wait for a short quiet window and
-                        # return the latest committed text we see.
-                        best_generation = self._transcript_generation
-                        best_text = self._committed_text_locked()
-
-                    # If we didn't have an existing transcript, accept the first one we get.
-                    if existing_generation == 0 and self._transcript_generation > 0:
-                        best_generation = self._transcript_generation
-                        best_text = self._committed_text_locked()
-
-                    if 'best_generation' in locals():
-                        settle_deadline = min(deadline, time.time() + 0.6)
-                        while time.time() < settle_deadline:
-                            settle_remaining = max(0.0, settle_deadline - time.time())
-                            # Wait for another committed transcript (or time out and return the best we have)
-                            self._transcript_event.clear()
-                            if not self._transcript_event.wait(timeout=settle_remaining):
-                                break
-                            # Incorporate any newer commit
-                            if self._transcript_generation > best_generation:
-                                best_generation = self._transcript_generation
-                                best_text = self._committed_text_locked()
-
-                        result = best_text
+                    now = time.monotonic()
+                    if settle_deadline is None and self._transcript_generation > existing_generation:
+                        settle_deadline = min(deadline, now + self.FINAL_SETTLE_SECONDS)
+                    remaining = (deadline if settle_deadline is None else settle_deadline) - now
+                    if remaining <= 0:
+                        if settle_deadline is None:
+                            break
+                        result = self._committed_text_locked()
                         self._current_transcript = ''
                         self._committed_segments = []
+                        self._transcript_event.clear()
                         self.audio_buffer_seconds = 0.0
                         print(
                             f'[ELEVENLABS] Transcript received ({len(result)} chars)',
@@ -606,8 +589,10 @@ class ElevenLabsRealtimeClient(RealtimeAudioClientBase):
                         )
                         return result
 
-                # Event may have been set by an error or a stale callback; keep waiting.
-                self._transcript_event.clear()
+                    # Clear under the same lock as the generation check, then let
+                    # provider callbacks publish any final tail while we wait.
+                    self._transcript_event.clear()
+                self._transcript_event.wait(timeout=remaining)
 
             print(
                 f'[ELEVENLABS] Timeout waiting for transcript ({timeout}s)',
