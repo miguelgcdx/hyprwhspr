@@ -256,8 +256,11 @@ class RecordingControlServer:
                         chunks.append(chunk)
                     if not chunks:
                         # EOF remains readable until this descriptor is replaced.
-                        # Reopen it so an empty writer cannot leave the daemon spinning.
-                        break
+                        # Open the replacement first so writes racing EOF stay buffered.
+                        replacement = os.open(str(self.fifo_path), os.O_RDONLY | os.O_NONBLOCK)
+                        os.close(fd)
+                        fd = replacement
+                        continue
                     # Dispatch with the read end still open. A command written while
                     # this one runs (a start takes up to ~2s) stays buffered; closing
                     # the last reader would silently discard it.
@@ -291,8 +294,8 @@ class RecordingControlServer:
     FIFO_WRITE_WAIT_SECS = 1.0
 
     def _write_fifo(self, command, wait=None):
-        # A non-blocking open fails with ENXIO while no reader holds the FIFO:
-        # before the listener first opens it, and as it reopens after EOF.
+        # A non-blocking open fails with ENXIO while no reader holds the FIFO,
+        # for example before the listener first opens it.
         # Retry briefly rather than drop the command.
         deadline = time.monotonic() + (self.FIFO_WRITE_WAIT_SECS if wait is None else wait)
         while True:

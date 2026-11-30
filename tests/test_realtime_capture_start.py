@@ -3,13 +3,14 @@
 from pathlib import Path
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 import numpy as np
 
-from tests.test_suspend_resume_recovery import _import_main_isolated
+from tests.test_suspend_resume_recovery import _import_main_isolated, patch_app_global
 from backends.realtime_ws_backend import DeferredRealtimeCapture, RealtimeWsBackend
 from whisper_manager import WhisperManager
 
@@ -159,19 +160,22 @@ class RealtimeCaptureStartTests(unittest.TestCase):
 
     def test_warm_capture_uses_existing_direct_path(self):
         self.client.connected = True
-        def second_frame():
+
+        def second_frame(_delay):
             with self.app.audio_capture.lock:
                 self.app.audio_capture.frames_since_start += 1
-        callback = threading.Timer(0.1, second_frame)
-        self.app._show_mic_osd.side_effect = callback.start
-        self.addCleanup(callback.cancel)
-        self.assertTrue(self.server._write_fifo("start"))
-        self.assertTrue(self.capture_started.wait(1))
-        self.assertIs(self.callback, self.backend._realtime_streaming_callback)
-        self.assertFalse(self.reconnect_began.is_set())
-        self.assertTrue(self.app._start_settled.wait(1))
-        self.assertTrue(self.server._write_fifo("stop"))
-        self.assertTrue(self.processed.wait(1))
+
+        # Deliver the second frame after the stability check samples the first.
+        capture_time = mock.Mock(wraps=time)
+        capture_time.sleep.side_effect = second_frame
+        with patch_app_global(self.main.hyprwhsprApp, "time", capture_time):
+            self.assertTrue(self.server._write_fifo("start"))
+            self.assertTrue(self.capture_started.wait(1))
+            self.assertIs(self.callback, self.backend._realtime_streaming_callback)
+            self.assertFalse(self.reconnect_began.is_set())
+            self.assertTrue(self.app._start_settled.wait(1))
+            self.assertTrue(self.server._write_fifo("stop"))
+            self.assertTrue(self.processed.wait(1))
 
 
 class DeferredRealtimeCaptureTests(unittest.TestCase):
