@@ -16,6 +16,8 @@ import gi
 gi.require_version('Gtk', '4.0')
 from gi.repository import Gtk, GLib
 
+from .preview_dictionary import PreviewDictionary
+
 
 def is_gnome():
     desktop = os.environ.get('XDG_CURRENT_DESKTOP', '').lower()
@@ -76,6 +78,7 @@ class MicOSD:
         self._state_poll_timer_id = None
         self._last_visualizer_state = None
         self._last_preview_text = None
+        self._preview_dictionary = PreviewDictionary(os.environ.get("HYPRWHSPR_PREVIEW_DICTIONARY"))
         self.daemon = daemon
         self.visible = False
         self.theme_watcher = None
@@ -204,6 +207,8 @@ class MicOSD:
             return
 
         self.visible = True
+        if getattr(self.visualization, "preview_mode", None) == "pill":
+            self._preview_dictionary.refresh()
         if self.theme_watcher:
             self.theme_watcher.resume()
         self.window.set_visible(True)
@@ -367,7 +372,7 @@ class MicOSD:
             if preview != self._last_preview_text:
                 self._last_preview_text = preview
                 if self.window and hasattr(self.window, 'set_preview_text'):
-                    self.window.set_preview_text(preview)
+                    self.window.set_preview_text(self._preview_dictionary.apply(preview))
         except Exception:
             pass  # Ignore file read errors
         return True  # Continue polling
