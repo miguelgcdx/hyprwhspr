@@ -159,6 +159,12 @@ class WhisperManager:
         backend = self._backend
         return backend.get_streaming_callback() if backend is not None else None
 
+    def prepare_deferred_realtime_capture(self):
+        backend = self._backend
+        if backend is not None and backend.streams_audio:
+            return backend.prepare_deferred_capture()
+        return None
+
     def realtime_connect_failure(self) -> Optional[str]:
         """Why realtime recovery last failed ('connecting'/'cooldown'/'failed'), else None.
 

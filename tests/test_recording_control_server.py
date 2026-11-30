@@ -127,6 +127,27 @@ class RecordingControlServerTests(unittest.TestCase):
 
             self.assertTrue(self._wait_for(lambda: reader_open_count() >= 2))
 
+    def test_command_written_after_eof_survives_reader_reopen(self):
+        self.assertTrue(self.server.prepare_fifo())
+        real_read = os.read
+        wrote_after_eof = []
+
+        def write_at_eof(fd, size):
+            chunk = real_read(fd, size)
+            if (not chunk and threading.current_thread().name == "RecordingControlListener"
+                    and not wrote_after_eof):
+                wrote_after_eof.append(self.server._write_fifo("stop", wait=0))
+            return chunk
+
+        with mock.patch("recording_control_server.os.read", side_effect=write_at_eof):
+            self.assertTrue(self.server.start())
+            fd = os.open(self.fifo, os.O_WRONLY)
+            os.close(fd)
+            delivered = self._wait_for(lambda: self.commands == [("stop", None)])
+
+        self.assertEqual(wrote_after_eof, [True])
+        self.assertTrue(delivered)
+
     def test_start_stop_start_and_socket_permissions_cleanup(self):
         self.assertTrue(self.server.prepare_fifo())
         self.assertTrue(self.server.start())

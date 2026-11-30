@@ -485,6 +485,7 @@ class hyprwhsprApp(RecordingMixin, ShortcutsMixin, SilenceMixin, FeedbackMixin, 
                 getattr(target, method)()
 
         try:
+            cleanup_step("discard pending realtime capture", self._cancel_deferred_realtime_capture)
             cleanup_step("stop recording control server", self._recording_control_server.stop)
 
             # Remove the tray icon
