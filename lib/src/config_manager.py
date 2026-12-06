@@ -188,7 +188,7 @@ def build_default_config():
         'cohere_transcribe_compile': False,      # torch.compile encoder for faster throughput (adds warmup on first call)
         # Audio feedback settings
         'audio_feedback': True,              # Play sounds on recording start/stop/error
-        'audio_volume': 0.5,                 # Master audio feedback volume (0.0-1.0)
+        'audio_volume': 0.5,                 # Master audio feedback volume (0.1-1.0)
         'start_sound_volume': 1.0,           # Volume multiplier for start sound
         'stop_sound_volume': 1.0,            # Volume multiplier for stop sound
         'error_sound_volume': 0.5,           # Volume multiplier for error sound
