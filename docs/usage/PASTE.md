@@ -21,6 +21,8 @@ The default is `null`, which auto-detects the appropriate paste chord from the
 focused application. The legacy `shift_paste` setting also accepts `null` for
 the same auto-detection behavior.
 
+To type text directly instead of pasting, for apps that reject a paste chord, set `inject_mode` to `"wtype"` or `"ydotool_type"`. This skips the clipboard. The default, `null`, uses the clipboard and a paste shortcut.
+
 ## App-specific paste keys
 
 Some apps use non-standard paste shortcuts — GUI Emacs, for example, uses Ctrl+Y while Ctrl+V scrolls. Set per-app behavior with `applications`, keyed by window identifier:

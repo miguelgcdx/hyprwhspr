@@ -6,11 +6,11 @@ Add the hyprwhspr status module to your `~/.config/waybar/config`:
 {
     "custom/hyprwhspr": {
         "exec": "/usr/lib/hyprwhspr/config/hyprland/hyprwhspr-tray.sh status",
-        "interval": 2,
+        "interval": 1,
         "return-type": "json",
         "exec-on-event": true,
         "format": "{}",
-        "on-click": "/usr/lib/hyprwhspr/config/hyprland/hyprwhspr-tray.sh toggle",
+        "on-click": "/usr/lib/hyprwhspr/config/hyprland/hyprwhspr-tray.sh record",
         "on-click-right": "/usr/lib/hyprwhspr/config/hyprland/hyprwhspr-tray.sh restart",
         "tooltip": true
     }

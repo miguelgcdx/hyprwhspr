@@ -8,11 +8,11 @@ By default hyprwhspr follows your system's default input source, so changing you
 }
 ```
 
-`audio_device_name` and `audio_device_id` accept the same three forms:
+`audio_device_name` takes a source name or a name substring. `audio_device_id` takes a source name or a device index:
 
 - **A source name** — `alsa_input.usb-Elgato_Systems_Elgato_Wave_XLR_ABC123-00.analog-stereo`. Most reliable; list yours with `pactl list short sources`.
-- **A name substring** — `Elgato`. Convenient and stable across reboots. If it matches several sources, your default source wins the tie; otherwise hyprwhspr refuses to guess and falls back.
-- **A device index** — `"audio_device_id": 2`. Indices move across reboots, so prefer a name.
+- **A name substring** (`audio_device_name` only) — `Elgato`. Convenient and stable across reboots. If it matches several sources, your default source wins the tie; otherwise hyprwhspr refuses to guess and falls back.
+- **A device index** (`audio_device_id` only) — `"audio_device_id": 2`. Indices move across reboots, so prefer a name.
 
 On PipeWire/PulseAudio a pinned mic is captured *through* the sound server:
 
