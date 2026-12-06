@@ -18,8 +18,21 @@ OPTIONAL_PACKAGES = (
     "faster_whisper", "ctranslate2", "transformers", "nemo",
 )
 
+# Required runtime packages the test suite mocks; stubbed when not installed.
+REQUIRED_PACKAGES = (
+    "sounddevice", "soxr", "soundfile", "evdev", "evdev.ecodes", "pyperclip", "pyudev", "pulsectl",
+)
+
 _PROBE = """
-import importlib, sys, traceback
+import importlib, importlib.util, sys, traceback
+from unittest import mock
+for name in {required!r}:
+    try:
+        present = importlib.util.find_spec(name) is not None
+    except ModuleNotFoundError:
+        present = False
+    if not present:
+        sys.modules[name] = mock.MagicMock(name=name)
 for name in {optional!r}:
     sys.modules[name] = None
 sys.path[:0] = [{lib!r}, {src!r}]
@@ -47,7 +60,7 @@ class OptionalGuiImportTests(unittest.TestCase):
     def test_core_modules_import_without_gui_gpu_or_desktop(self):
         env = {k: v for k, v in os.environ.items()
                if k not in ("WAYLAND_DISPLAY", "DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE")}
-        probe = _PROBE.format(optional=OPTIONAL_PACKAGES,
+        probe = _PROBE.format(optional=OPTIONAL_PACKAGES, required=REQUIRED_PACKAGES,
                               lib=str(ROOT / "lib"), src=str(ROOT / "lib" / "src"))
         result = subprocess.run([sys.executable, "-c", probe, *core_modules()],
                                 capture_output=True, text=True, env=env, cwd=ROOT, timeout=120,
