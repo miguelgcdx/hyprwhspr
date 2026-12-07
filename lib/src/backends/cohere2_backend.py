@@ -51,12 +51,18 @@ def _cached_model_path(model_id):
 class Cohere2Backend(TranscriptionBackend):
     """Transformers backend; CUDA context needs a refresh after long idle."""
 
+    # Only a CUDA context goes stale over a long idle; reloading the CPU model
+    # would just add seconds to the next dictation.
+    @property
+    def reinit_on_idle(self):
+        return self._device == 'cuda'
+
     name = 'cohere-transcribe-2'
     loads_in_background = True
-    reinit_on_idle = True
 
     def __init__(self, manager):
         super().__init__(manager)
+        self._device = None
         self._model = None
         self._processor = None
         self._rejected_languages = set()  # unsupported codes already reported
@@ -86,6 +92,7 @@ class Cohere2Backend(TranscriptionBackend):
         else:
             dtype = torch.float32
 
+        self._device = device
         log(f'[BACKEND] Loading {model_id} (device={device}, dtype={dtype})')
         model_path = _cached_model_path(model_id)
         with _quiet_loader_output():

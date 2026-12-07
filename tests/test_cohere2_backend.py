@@ -173,6 +173,12 @@ class InitializeTests(unittest.TestCase):
         self.assertEqual(load.call_args.kwargs['dtype'], 'bfloat16')
         load.return_value.to.assert_called_once_with('cuda')
 
+    def test_only_a_cuda_model_reloads_after_long_idle(self):
+        cpu, _, _, _ = self._init()
+        self.assertFalse(cpu.reinit_on_idle)
+        gpu, _, _, _ = self._init(cuda=True)
+        self.assertTrue(gpu.reinit_on_idle)
+
     def test_explicit_float32_dtype_and_cpu_device_are_honoured(self):
         _, ok, _, transformers = self._init(
             {'cohere_transcribe_device': 'cpu', 'cohere_transcribe_dtype': 'bfloat16'}, cuda=True)
