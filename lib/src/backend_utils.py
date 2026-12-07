@@ -129,7 +129,7 @@ def normalize_backend(backend: str) -> str:
 # Backends that install packages into the local venv (vs. remote API backends).
 # Single source of truth — used by setup, install validation, and repair.
 # 'amd' is accepted pre-normalization (normalize_backend maps it to 'vulkan').
-LOCAL_INSTALL_BACKENDS = ('cpu', 'nvidia', 'amd', 'vulkan', 'parakeet-cpp', 'onnx-asr', 'faster-whisper', 'cohere-transcribe', 'qwen3-asr')
+LOCAL_INSTALL_BACKENDS = ('cpu', 'nvidia', 'amd', 'vulkan', 'parakeet-cpp', 'onnx-asr', 'faster-whisper', 'cohere-transcribe', 'cohere-transcribe-2', 'qwen3-asr')
 
 # Python module each local backend needs importable from the venv.
 # Single source of truth — used to verify installs and detect missing backends.
@@ -142,6 +142,7 @@ BACKEND_IMPORT_MODULES = {
     'onnx-asr': 'onnx_asr',
     'faster-whisper': 'faster_whisper',
     'cohere-transcribe': 'transformers',
+    'cohere-transcribe-2': 'transformers',
     # A bundled executable, not an importable Python package; callers must
     # validate its runtime manifest rather than attempt an import.
     'qwen3-asr': None,
@@ -152,6 +153,27 @@ BACKEND_IMPORT_MODULES = {
 # detection, so an unset or unsupported language is a user-visible problem;
 # kept here so the CLI can name them without loading the model.
 COHERE_LANGUAGES = ('ar', 'de', 'el', 'en', 'es', 'fr', 'it', 'ja', 'ko', 'nl', 'pl', 'pt', 'vi', 'zh')
+
+# Cohere Transcribe 2.0 variants (cohere_transcribe_2_model) -> (Hugging Face
+# repo, approximate download size). Both accept COHERE_LANGUAGES and, unlike
+# 03-2026, detect the language themselves when none is set.
+COHERE_TRANSCRIBE_2_MODELS = {
+    'nano': ('CohereLabs/cohere-transcribe-2.0-nano', '~0.9 GB'),
+    'full': ('CohereLabs/cohere-transcribe-2.0', '~4.3 GB'),
+}
+COHERE_TRANSCRIBE_2_DEFAULT_MODEL = 'nano'
+# Repo files transformers never reads: card assets, sample audio and vLLM's FP8
+# scales. Download and the offline load must skip the same set: huggingface_hub
+# refuses a local snapshot that lacks any file its patterns still select.
+COHERE_TRANSCRIBE_2_IGNORE_PATTERNS = ('assets/*', 'tests/*', '*.md', '.gitattributes',
+                                       'fp8_scales.safetensors')
+
+
+def cohere_transcribe_2_variant(value):
+    """Parse a cohere_transcribe_2_model value; None for anything unknown."""
+    variant = (value or COHERE_TRANSCRIBE_2_DEFAULT_MODEL)
+    variant = variant.strip().lower() if isinstance(variant, str) else None
+    return variant if variant in COHERE_TRANSCRIBE_2_MODELS else None
 
 # English names for the languages Qwen3-ASR recognises, keyed by the ISO codes
 # used everywhere else in hyprwhspr. llama.cpp forwards a transcription's
@@ -187,6 +209,7 @@ BACKEND_SUMMARIES = {
     'nvidia': 'Whisper via whisper.cpp · NVIDIA (CUDA) · may compile from source',
     'vulkan': 'Whisper via whisper.cpp · Vulkan (AMD/Intel) · may compile from source',
     'cohere-transcribe': 'Cohere Transcribe · 4 GB VRAM, or 8 GB RAM on CPU · Hugging Face token required',
+    'cohere-transcribe-2': 'Cohere Transcribe 2.0 · Nano ~0.9 GB (CPU-friendly) or full ~4.3 GB · language auto-detect',
     'qwen3-asr': 'Qwen3-ASR via llama.cpp · CPU or Vulkan · ~2.4 GB · experimental',
 }
 
@@ -197,6 +220,7 @@ BACKEND_DISPLAY_NAMES = {
     'pywhispercpp': 'Local (pywhispercpp)',
     'onnx-asr': 'Parakeet TDT V3 (onnx-asr, CPU/GPU)',
     'cohere-transcribe': 'Cohere Transcribe 2B (transformers, CPU/GPU)',
+    'cohere-transcribe-2': 'Cohere Transcribe 2.0 (transformers, CPU/GPU)',
     'rest-api': 'REST API',
     'realtime-ws': 'Realtime WebSocket',
     'cpu': 'Whisper CPU (pywhispercpp)',

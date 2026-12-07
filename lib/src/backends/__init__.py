@@ -10,6 +10,7 @@ backend means adding a module here and registering its class in BACKENDS.
 from .base import TranscriptionBackend
 from .parakeet_cpp_backend import ParakeetCppBackend
 from .cohere_backend import CohereBackend
+from .cohere2_backend import Cohere2Backend
 from .faster_whisper_backend import FasterWhisperBackend
 from .onnx_asr_backend import OnnxAsrBackend
 from .pywhispercpp_backend import PywhispercppBackend
@@ -20,6 +21,7 @@ from .rest_api_backend import RestApiBackend
 BACKENDS = {
     ParakeetCppBackend.name: ParakeetCppBackend,
     CohereBackend.name: CohereBackend,
+    Cohere2Backend.name: Cohere2Backend,
     FasterWhisperBackend.name: FasterWhisperBackend,
     OnnxAsrBackend.name: OnnxAsrBackend,
     PywhispercppBackend.name: PywhispercppBackend,
@@ -33,6 +35,7 @@ __all__ = [
     'ParakeetCppBackend',
     'TranscriptionBackend',
     'CohereBackend',
+    'Cohere2Backend',
     'FasterWhisperBackend',
     'OnnxAsrBackend',
     'PywhispercppBackend',

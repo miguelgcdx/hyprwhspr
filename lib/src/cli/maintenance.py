@@ -219,7 +219,7 @@ def _detect_current_backend(existing_cfg: Optional[dict] = None) -> Optional[str
                 except Exception:
                     pass
             # faster-whisper configured but not installed - fall through to return None
-        if backend == 'cohere-transcribe':
+        if backend in ('cohere-transcribe', 'cohere-transcribe-2'):
             # Verify transformers is installed in venv
             venv_python = VENV_DIR / 'bin' / 'python'
             if venv_python.exists():
@@ -231,7 +231,7 @@ def _detect_current_backend(existing_cfg: Optional[dict] = None) -> Optional[str
                         text=True
                     )
                     if result.returncode == 0:
-                        return 'cohere-transcribe'
+                        return backend
                 except Exception:
                     pass
             # cohere-transcribe configured but not installed - fall through to return None
@@ -349,6 +349,21 @@ def _cleanup_backend(backend_type: str) -> bool:
                     capture_output=True
                 )
                 log_success("Cohere Transcribe backend cleaned up")
+            except Exception as e:
+                log_warning(f"Cleanup warning: {e}")
+        return True
+
+    if backend_type == 'cohere-transcribe-2':
+        log_info("Cleaning up Cohere Transcribe 2.0 backend...")
+        pip_bin = VENV_DIR / 'bin' / 'pip'
+        if pip_bin.exists():
+            try:
+                subprocess.run(
+                    [str(pip_bin), 'uninstall', '-y', 'transformers', 'librosa'],
+                    check=False,
+                    capture_output=True
+                )
+                log_success("Cohere Transcribe 2.0 backend cleaned up")
             except Exception as e:
                 log_warning(f"Cleanup warning: {e}")
         return True

@@ -3,12 +3,12 @@
 import math
 
 try:
-    from .backend_utils import normalize_backend
+    from .backend_utils import COHERE_TRANSCRIBE_2_MODELS, cohere_transcribe_2_variant, normalize_backend
     from .openai_realtime_models import uses_manual_commit
     from .realtime_protocols import resolve_protocol
     from .text_processing import preprocess_text, resolve_processing_context
 except ImportError:
-    from backend_utils import normalize_backend
+    from backend_utils import COHERE_TRANSCRIBE_2_MODELS, cohere_transcribe_2_variant, normalize_backend
     from openai_realtime_models import uses_manual_commit
     from realtime_protocols import resolve_protocol
     from text_processing import preprocess_text, resolve_processing_context
@@ -49,6 +49,9 @@ def _backend_model(config, backend):
         return _setting(config, 'websocket_model', None)
     if backend == 'cohere-transcribe':
         return 'CohereLabs/cohere-transcribe-03-2026'
+    if backend == 'cohere-transcribe-2':
+        variant = cohere_transcribe_2_variant(_setting(config, 'cohere_transcribe_2_model', None))
+        return COHERE_TRANSCRIBE_2_MODELS[variant][0] if variant else None
     if backend == 'qwen3-asr':
         return _setting(config, 'qwen3_asr_model', None)
     return _setting(config, 'model', None)

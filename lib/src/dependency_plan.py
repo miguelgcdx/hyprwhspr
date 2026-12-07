@@ -25,6 +25,10 @@ PLAN_SPECS = {
     'elevenlabs': ('requirements-realtime-elevenlabs.txt', CORE_IMPORTS + ('elevenlabs',), 'elevenlabs'),
     'cohere': ('requirements-cohere-transcribe.txt', CORE_IMPORTS + (
         'pandas', 'scipy', 'numba', 'sklearn', 'transformers', 'torch', 'librosa', 'huggingface_hub'), 'cohere'),
+    # Separate from 'cohere': 2.0 needs a transformers that 03-2026's remote code rejects.
+    'cohere-transcribe-2': ('requirements-cohere-transcribe-2.txt', CORE_IMPORTS + (
+        'scipy', 'numba', 'sklearn', 'transformers', 'torch', 'librosa', 'huggingface_hub'),
+        'cohere-transcribe-2'),
     'onnx-cpu': ('requirements-onnx-asr.txt', CORE_IMPORTS + ('onnx_asr',), 'onnx'),
     'onnx-gpu': ('requirements-onnx-asr-gpu.txt', CORE_IMPORTS + ('onnx_asr',), 'onnx'),
     'faster-cpu': ('requirements-faster-whisper.txt', CORE_IMPORTS + ('faster_whisper',), 'faster-whisper'),
@@ -77,7 +81,7 @@ def plan_key(backend: str, provider: Optional[str], variant: Optional[str], erro
         return 'onnx-gpu' if variant in ('gpu', 'cuda') else 'onnx-cpu'
     if backend == 'faster-whisper':
         return 'faster-cuda' if variant in ('gpu', 'cuda') else 'faster-cpu'
-    if backend in ('qwen3-asr', 'parakeet-cpp'):
+    if backend in ('qwen3-asr', 'parakeet-cpp', 'cohere-transcribe-2'):
         return backend
     raise error(f"No dependency manifest is defined for backend {backend!r}")
 

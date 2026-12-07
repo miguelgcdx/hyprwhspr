@@ -1,0 +1,16 @@
+-r requirements.txt
+# Cohere Transcribe 2.0 (cohere_asr_v2) is native in transformers main but in
+# no release yet. Pinned to a commit verified to load and transcribe the
+# Nano model (reports 5.28.0.dev0); move to the first release that ships it.
+# Installing from git needs git on PATH.
+torch
+transformers[torch,audio] @ git+https://github.com/huggingface/transformers@4d3c8dcf9064055d92f5ff36b6b5e25706cb79c0
+huggingface_hub
+# Transformers and librosa load this compiled scientific stack at runtime.
+# Keep it in the managed plan so incompatible inherited distro wheels can be
+# relocated before model initialization.
+scikit-learn
+scipy
+numba
+librosa
+soundfile

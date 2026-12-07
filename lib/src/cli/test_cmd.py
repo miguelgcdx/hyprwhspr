@@ -15,9 +15,11 @@ except ImportError:
     from backend_installer import PYWHISPERCPP_MODELS_DIR
 
 try:
-    from ..backend_utils import is_valid_http_url, normalize_backend, redact_url
+    from ..backend_utils import (COHERE_TRANSCRIBE_2_MODELS, cohere_transcribe_2_variant,
+                                 is_valid_http_url, normalize_backend, redact_url)
 except ImportError:
-    from backend_utils import is_valid_http_url, normalize_backend, redact_url
+    from backend_utils import (COHERE_TRANSCRIBE_2_MODELS, cohere_transcribe_2_variant,
+                               is_valid_http_url, normalize_backend, redact_url)
 
 try:
     from ..credential_manager import get_credential
@@ -211,6 +213,29 @@ def test_command(live: bool = False, mic_only: bool = False):
             backend_ready = True
         except ImportError:
             log_error("transformers not installed. Run: hyprwhspr setup and select cohere-transcribe")
+            all_passed = False
+
+    elif backend == 'cohere-transcribe-2':
+        try:
+            from transformers import AutoModelForSpeechSeq2Seq  # noqa: F401
+            log_success("Cohere Transcribe 2.0 (transformers) available")
+            variant = cohere_transcribe_2_variant(config.get_setting('cohere_transcribe_2_model', None))
+            if variant is None:
+                log_error("cohere_transcribe_2_model must be one of: "
+                          + ', '.join(COHERE_TRANSCRIBE_2_MODELS))
+                all_passed = False
+            else:
+                model_id = COHERE_TRANSCRIBE_2_MODELS[variant][0]
+                hf_cache = (Path.home() / '.cache' / 'huggingface' / 'hub'
+                            / ('models--' + model_id.replace('/', '--')))
+                if hf_cache.exists():
+                    log_success(f"{model_id} cached in ~/.cache/huggingface/hub/")
+                    backend_ready = True
+                else:
+                    log_error(f"{model_id} not downloaded. Run: hyprwhspr model download")
+                    all_passed = False
+        except ImportError:
+            log_error("transformers not installed. Run: hyprwhspr setup and select Cohere Transcribe 2.0")
             all_passed = False
 
     elif backend == 'parakeet-cpp':

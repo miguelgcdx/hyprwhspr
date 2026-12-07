@@ -16,7 +16,8 @@ class ProcessingLanguageTests(unittest.TestCase):
     def test_language_and_translation_matrix(self):
         for backend in ('pywhispercpp', 'local', 'cpu', 'nvidia', 'amd', 'vulkan',
                         'faster-whisper', 'rest-api', 'remote', 'realtime-ws',
-                        'onnx-asr', 'parakeet-cpp', 'cohere-transcribe', 'qwen3-asr'):
+                        'onnx-asr', 'parakeet-cpp', 'cohere-transcribe', 'cohere-transcribe-2',
+                        'qwen3-asr'):
             for task in ('transcribe', 'translate'):
                 with self.subTest(backend=backend, task=task):
                     config = ConfigStub({'language': ' FR ', 'task': task,

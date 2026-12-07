@@ -41,9 +41,15 @@ except ImportError:
 
 # Shared backend helpers
 try:
-    from .backend_utils import LOCAL_INSTALL_BACKENDS, vulkaninfo_has_hardware_gpu
+    from .backend_utils import (LOCAL_INSTALL_BACKENDS, COHERE_TRANSCRIBE_2_DEFAULT_MODEL,
+                                COHERE_TRANSCRIBE_2_IGNORE_PATTERNS,
+                                COHERE_TRANSCRIBE_2_MODELS, cohere_transcribe_2_variant,
+                                vulkaninfo_has_hardware_gpu)
 except ImportError:
-    from backend_utils import LOCAL_INSTALL_BACKENDS, vulkaninfo_has_hardware_gpu
+    from backend_utils import (LOCAL_INSTALL_BACKENDS, COHERE_TRANSCRIBE_2_DEFAULT_MODEL,
+                               COHERE_TRANSCRIBE_2_IGNORE_PATTERNS,
+                               COHERE_TRANSCRIBE_2_MODELS, cohere_transcribe_2_variant,
+                               vulkaninfo_has_hardware_gpu)
 
 try:
     from .nvidia_probe import responding_gpu_listing
@@ -1773,7 +1779,8 @@ def execute_dependency_plan(plan: DependencyPlan, custom_python: Optional[str] =
     if os.environ.get('HYPRWHSPR_GENERATION'):
         backend = {'rest': 'rest-api', 'realtime': 'realtime-ws', 'elevenlabs': 'realtime-ws',
                    'cohere': 'cohere-transcribe', 'onnx': 'onnx-asr', 'faster-whisper': 'faster-whisper',
-                   'parakeet-cpp': 'parakeet-cpp', 'qwen3-asr': 'qwen3-asr', 'pywhispercpp': 'pywhispercpp'}[plan.family]
+                   'parakeet-cpp': 'parakeet-cpp', 'qwen3-asr': 'qwen3-asr', 'pywhispercpp': 'pywhispercpp',
+                   'cohere-transcribe-2': 'cohere-transcribe-2'}[plan.family]
         _managed_select(backend, custom_python, force_rebuild,
                         provider='elevenlabs' if plan.family == 'elevenlabs' else None,
                         variant=plan.accelerated_variant)
@@ -2838,24 +2845,23 @@ except BaseException:
 '''
 
 
-def download_cohere_transcribe_model(hf_token: Optional[str] = None) -> Tuple[bool, Optional[str]]:
-    """Download Cohere weights through the managed venv without a fixed timeout."""
+def _run_venv_download(script: str, env_extra: dict, label: str) -> Tuple[bool, Optional[str]]:
+    """Run a download script in the managed venv without a fixed timeout."""
     venv_python = VENV_DIR / 'bin' / 'python'
     if not venv_python.exists():
-        return False, f'Cohere Transcribe venv not found at {venv_python}'
+        return False, f'{label} venv not found at {venv_python}'
     env = {**os.environ, 'PYTHONUNBUFFERED': '1'}
     # Hugging Face retries/resumes files itself; this only bounds a stalled read,
     # not the total multi-gigabyte download duration.
     env.setdefault('HF_HUB_DOWNLOAD_TIMEOUT', '60')
-    if hf_token:
-        env['HF_TOKEN'] = hf_token
+    env.update(env_extra)
     diagnostic_file = tempfile.NamedTemporaryFile(
         prefix='hyprwhspr-cohere-download-', suffix='.log', delete=False)
     diagnostic_file.close()
     diagnostic_path = Path(diagnostic_file.name)
     env['HYPRWHSPR_DOWNLOAD_DIAGNOSTIC'] = str(diagnostic_path)
     try:
-        run_command([str(venv_python), '-c', _COHERE_DOWNLOAD_SCRIPT], check=True,
+        run_command([str(venv_python), '-c', script], check=True,
                     env=env, verbose=True)
         return True, None
     except Exception as exc:
@@ -2864,12 +2870,68 @@ def download_cohere_transcribe_model(hf_token: Optional[str] = None) -> Tuple[bo
         except OSError:
             detail = str(exc)
         detail = detail or str(exc)
-        return False, f'Cohere Transcribe model download failed:\n{detail}'
+        return False, f'{label} model download failed:\n{detail}'
     finally:
         try:
             diagnostic_path.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def download_cohere_transcribe_model(hf_token: Optional[str] = None) -> Tuple[bool, Optional[str]]:
+    """Download Cohere weights through the managed venv without a fixed timeout."""
+    return _run_venv_download(_COHERE_DOWNLOAD_SCRIPT,
+                              {'HF_TOKEN': hf_token} if hf_token else {},
+                              'Cohere Transcribe')
+
+
+# 2.0 is ungated and loads natively, so fetching the snapshot is enough.
+_COHERE_2_DOWNLOAD_SCRIPT = r'''
+import json, os, traceback
+try:
+    try:
+        from huggingface_hub import enable_progress_bars
+        enable_progress_bars()
+    except ImportError:
+        pass
+    from huggingface_hub import snapshot_download
+    model_id = os.environ["HYPRWHSPR_MODEL_ID"]
+    print(f"Downloading {model_id}...", flush=True)
+    snapshot_download(model_id, ignore_patterns=json.loads(os.environ["HYPRWHSPR_IGNORE_PATTERNS"]))
+    print("Model downloaded and cached successfully", flush=True)
+except BaseException:
+    diagnostic = traceback.format_exc()
+    diagnostic_path = os.environ.get("HYPRWHSPR_DOWNLOAD_DIAGNOSTIC")
+    if diagnostic_path:
+        with open(diagnostic_path, "w", encoding="utf-8") as handle:
+            handle.write(diagnostic)
+    raise
+'''
+
+
+def _configured_cohere_transcribe_2_variant() -> str:
+    """The configured 2.0 variant; an unreadable or unknown value installs the default."""
+    try:
+        try:
+            from .config_manager import ConfigManager
+        except ImportError:
+            from config_manager import ConfigManager
+        value = ConfigManager(verbose=False).get_setting('cohere_transcribe_2_model', None)
+    except Exception:
+        value = None
+    return cohere_transcribe_2_variant(value) or COHERE_TRANSCRIBE_2_DEFAULT_MODEL
+
+
+def download_cohere_transcribe_2_model(variant: str) -> Tuple[bool, Optional[str]]:
+    """Download one Cohere Transcribe 2.0 variant ('nano' or 'full') into the HF cache."""
+    parsed = cohere_transcribe_2_variant(variant)
+    if parsed is None:
+        return False, (f"Unknown Cohere Transcribe 2.0 model '{variant}'; "
+                       f"choose one of: {', '.join(COHERE_TRANSCRIBE_2_MODELS)}")
+    model_id = COHERE_TRANSCRIBE_2_MODELS[parsed][0]
+    env = {'HYPRWHSPR_MODEL_ID': model_id,
+           'HYPRWHSPR_IGNORE_PATTERNS': json.dumps(list(COHERE_TRANSCRIBE_2_IGNORE_PATTERNS))}
+    return _run_venv_download(_COHERE_2_DOWNLOAD_SCRIPT, env, 'Cohere Transcribe 2.0')
 
 
 def _complete_pywhispercpp_cpu_fallback(created_items: dict) -> str:
@@ -3038,6 +3100,34 @@ def install_backend(backend_type: str, cleanup_on_failure: bool = True, force_re
 
             set_install_state('completed')
             log_success("Cohere Transcribe backend installation completed!")
+            return True
+
+        elif backend_type == 'cohere-transcribe-2':
+            try:
+                execute_dependency_plan(initial_plan, custom_python=custom_python,
+                                        force_rebuild=force_rebuild)
+            except Exception as exc:
+                error_msg = f"Failed to install Cohere Transcribe 2.0 dependencies: {exc}"
+                log_error(error_msg)
+                set_install_state('failed', error_msg)
+                return False
+
+            variant = _configured_cohere_transcribe_2_variant()
+            model_id, size = COHERE_TRANSCRIBE_2_MODELS[variant]
+            log_info(f"Downloading {model_id} from Hugging Face ({size})...")
+            downloaded, diagnostic = download_cohere_transcribe_2_model(variant)
+            if downloaded:
+                log_success("Cohere Transcribe 2.0 model downloaded and cached")
+            else:
+                error_msg = diagnostic or 'Cohere Transcribe 2.0 model download failed'
+                log_error(error_msg)
+                log_info("Re-running setup resumes the cached Hugging Face download.")
+                log_info("If Cohere Transcribe 2.0 is already configured, run: hyprwhspr model download")
+                set_install_state('failed', error_msg)
+                return False
+
+            set_install_state('completed')
+            log_success("Cohere Transcribe 2.0 backend installation completed!")
             return True
 
         elif backend_type == 'parakeet-cpp':

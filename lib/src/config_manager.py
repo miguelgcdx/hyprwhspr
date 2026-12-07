@@ -186,6 +186,9 @@ def build_default_config():
         'cohere_transcribe_device': 'auto',      # 'auto' | 'cuda' | 'cpu'
         'cohere_transcribe_dtype': 'bfloat16',   # 'bfloat16' | 'float32' — bfloat16 halves VRAM without float16 overflow in attention masking
         'cohere_transcribe_compile': False,      # torch.compile encoder for faster throughput (adds warmup on first call)
+        # Cohere Transcribe 2.0 backend (cohere-transcribe-2); device/dtype above apply to it too
+        'cohere_transcribe_2_model': 'nano',              # 'nano' (~0.9 GB) | 'full' (~4.3 GB)
+        'cohere_transcribe_2_transcript_mode': 'verbatim',  # 'verbatim' keeps fillers | 'clean' removes them
         # Audio feedback settings
         'audio_feedback': True,              # Play sounds on recording start/stop/error
         'audio_volume': 0.5,                 # Master audio feedback volume (0.1-1.0)

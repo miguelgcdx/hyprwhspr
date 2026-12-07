@@ -69,6 +69,7 @@ class BackendProxyTests(unittest.TestCase):
                 "onnx-asr",
                 "faster-whisper",
                 "cohere-transcribe",
+                "cohere-transcribe-2",
                 "realtime-ws",
                 "rest-api",
                 "qwen3-asr",

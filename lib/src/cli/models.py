@@ -21,11 +21,13 @@ except ImportError:
 try:
     from ..backend_installer import (VENV_DIR, PYWHISPERCPP_MODELS_DIR,
                                      download_cohere_transcribe_model as _download_cohere,
+                                     download_cohere_transcribe_2_model as _download_cohere_2,
                                      download_qwen3_asr_model as _download_qwen,
                                      set_install_state)
 except ImportError:
     from backend_installer import (VENV_DIR, PYWHISPERCPP_MODELS_DIR,
                                    download_cohere_transcribe_model as _download_cohere,
+                                   download_cohere_transcribe_2_model as _download_cohere_2,
                                    download_qwen3_asr_model as _download_qwen,
                                    set_install_state)
 
@@ -35,9 +37,11 @@ except ImportError:
     from qwen3_asr_runtime import QWEN3_ASR_MODELS
 
 try:
-    from ..backend_utils import normalize_backend, COHERE_LANGUAGES
+    from ..backend_utils import (normalize_backend, COHERE_LANGUAGES, COHERE_TRANSCRIBE_2_MODELS,
+                                 cohere_transcribe_2_variant)
 except ImportError:
-    from backend_utils import normalize_backend, COHERE_LANGUAGES
+    from backend_utils import (normalize_backend, COHERE_LANGUAGES, COHERE_TRANSCRIBE_2_MODELS,
+                               cohere_transcribe_2_variant)
 
 try:
     from ..credential_manager import get_credential
@@ -128,7 +132,7 @@ def model_command(action: str, model_name: str = None) -> bool:
     if action == 'unload':
         if backend in ('rest-api', 'realtime-ws'):
             log_error(f"Model unload not applicable for backend: {backend}")
-            log_info("Only local backends (pywhispercpp, faster-whisper, onnx-asr, cohere-transcribe, qwen3-asr) hold GPU memory.")
+            log_info("Only local backends (pywhispercpp, faster-whisper, onnx-asr, cohere-transcribe, cohere-transcribe-2, qwen3-asr) hold GPU memory.")
             return False
         if MODEL_UNLOADED_FILE.exists():
             log_warning("Model is already unloaded.")
@@ -234,6 +238,18 @@ def model_command(action: str, model_name: str = None) -> bool:
             return True
         elif action == 'download':
             return download_cohere_transcribe_model()
+        else:
+            log_error(f"Unknown model action: {action}")
+            return False
+    elif backend == 'cohere-transcribe-2':
+        if action == 'list':
+            list_cohere_transcribe_2_models(config)
+            return True
+        elif action == 'status':
+            cohere_transcribe_2_model_status(config)
+            return True
+        elif action == 'download':
+            return download_cohere_transcribe_2_model(config, explicit_model)
         else:
             log_error(f"Unknown model action: {action}")
             return False
@@ -553,3 +569,87 @@ def parakeet_cpp_model_status(config=None):
     except (RuntimeError, ValueError, OSError) as exc:
         print(f'Runtime unavailable: {exc}')
     print('Repair with hyprwhspr setup → Parakeet → Parakeet.cpp → reinstall.')
+
+
+# ==================== Cohere Transcribe 2.0 Model Commands ====================
+
+def _hf_cache_dir(model_id):
+    return Path.home() / '.cache' / 'huggingface' / 'hub' / ('models--' + model_id.replace('/', '--'))
+
+
+def _configured_cohere_2_variant(config):
+    return cohere_transcribe_2_variant(config.get_setting('cohere_transcribe_2_model', None))
+
+
+def cohere_transcribe_2_model_status(config=None):
+    """Report the configured Cohere Transcribe 2.0 variant's Hugging Face cache and language."""
+    config = config or ConfigManager(verbose=False)
+    variant = _configured_cohere_2_variant(config)
+    if variant is None:
+        value = config.get_setting('cohere_transcribe_2_model', None)
+        log_error(f"cohere_transcribe_2_model '{value}' is not one of: {', '.join(COHERE_TRANSCRIBE_2_MODELS)}")
+        return
+    model_id = COHERE_TRANSCRIBE_2_MODELS[variant][0]
+    model_cache = _hf_cache_dir(model_id)
+    if not model_cache.exists():
+        log_warning(f"{model_id} not found in ~/.cache/huggingface/hub/")
+        log_info("Download it with: hyprwhspr model download")
+    else:
+        total_bytes = sum(f.stat().st_size for f in model_cache.rglob('*') if f.is_file())
+        log_success(f"  {model_cache.name} ({total_bytes / (1024 ** 3):.1f} GB)")
+
+    language = (config.get_setting('language', None) or '').lower()
+    if not language:
+        log_info("  Language: auto-detect")
+    elif language in COHERE_LANGUAGES:
+        log_info(f"  Language: {language}")
+    else:
+        log_warning(f"  Language: {language} - unsupported, transcription will fail")
+        log_info(f"  Supported: {' '.join(COHERE_LANGUAGES)}, or unset to auto-detect")
+
+
+def list_cohere_transcribe_2_models(config=None):
+    """List the Cohere Transcribe 2.0 variants, marking the configured one."""
+    config = config or ConfigManager(verbose=False)
+    selected = _configured_cohere_2_variant(config)
+    print("Cohere Transcribe 2.0 models (cohere_transcribe_2_model):\n")
+    for variant, (model_id, size) in COHERE_TRANSCRIBE_2_MODELS.items():
+        marker = '  (selected)' if variant == selected else ''
+        print(f"  - {variant:5} {model_id}  ({size}){marker}")
+    print()
+    print("Storage: ~/.cache/huggingface/hub/")
+    print("Download another variant with: hyprwhspr model download <nano|full>")
+    print("Precision: bfloat16 on GPU (default), float32 on CPU")
+
+
+def download_cohere_transcribe_2_model(config=None, variant=None):
+    """Download (or resume) a Cohere Transcribe 2.0 variant; the configured one by default."""
+    config = config or ConfigManager(verbose=False)
+    configured = _configured_cohere_2_variant(config)
+    requested = variant or config.get_setting('cohere_transcribe_2_model', None)
+    parsed = cohere_transcribe_2_variant(requested)
+    if parsed is None:
+        log_error(f"Unknown Cohere Transcribe 2.0 model '{requested}'; "
+                  f"choose one of: {', '.join(COHERE_TRANSCRIBE_2_MODELS)}")
+        return False
+
+    venv_python = VENV_DIR / 'bin' / 'python'
+    if not venv_python.exists():
+        log_error("Cohere Transcribe 2.0 venv not found. Run: hyprwhspr setup")
+        return False
+
+    model_id, size = COHERE_TRANSCRIBE_2_MODELS[parsed]
+    log_info(f"Downloading {model_id} ({size})...")
+    success, diagnostic = _download_cohere_2(parsed)
+    if not success:
+        error = diagnostic or "Download failed"
+        log_error(error)
+        set_install_state('failed', error)
+        log_info("Run this command again to resume the cached download.")
+        return False
+    log_success("Model downloaded and cached successfully")
+    set_install_state('completed')
+    if parsed != configured:
+        log_info(f"{parsed} is ready but not selected; set \"cohere_transcribe_2_model\": \"{parsed}\" "
+                 "in config.json, then restart hyprwhspr.")
+    return True

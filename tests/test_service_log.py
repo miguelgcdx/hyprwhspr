@@ -21,6 +21,7 @@ CONVERTED = [
     'lib/src/text_injector.py',
     'lib/src/backends/base.py',
     'lib/src/backends/cohere_backend.py',
+    'lib/src/backends/cohere2_backend.py',
     'lib/src/backends/faster_whisper_backend.py',
     'lib/src/backends/onnx_asr_backend.py',
     'lib/src/backends/pywhispercpp_backend.py',

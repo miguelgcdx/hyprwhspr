@@ -53,9 +53,10 @@ class BackendMenuTests(unittest.TestCase):
         for backend, entry in (('onnx-asr', '1'), ('parakeet-cpp', '1'), ('faster-whisper', '2'),
                                ('cpu', '2'), ('nvidia', '2'), ('vulkan', '2'), ('amd', '2'),
                                ('pywhispercpp', '2'), ('cohere-transcribe', '3'),
+                               ('cohere-transcribe-2', '3'),
                                ('qwen3-asr', '4'), ('rest-api', '5'), ('realtime-ws', '6')):
             with self.subTest(backend=backend):
-                _, asked = self._select(backend, [None, None], confirm=False)
+                _, asked = self._select(backend, [None, None, None], confirm=False)
                 self.assertEqual(asked[0], ('Select backend', entry))
 
     def test_whisper_entry_installs_faster_whisper_on_nvidia(self):
@@ -75,7 +76,7 @@ class BackendMenuTests(unittest.TestCase):
 
     def test_same_choice_offers_reinstall(self):
         for confirm, reinstall in ((True, True), (False, False)):
-            result, asked = self._select('cohere-transcribe', ['3'], confirm=confirm)
+            result, asked = self._select('cohere-transcribe', ['3', None], confirm=confirm)
             self.assertEqual(result, ('cohere-transcribe', False, reinstall, None))
             self.assertIn('Reinstall backend?', [prompt for prompt, _ in asked])
 

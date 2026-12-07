@@ -29,6 +29,7 @@ class DependencyPlanTests(unittest.TestCase):
             ('realtime-ws', 'custom', None): 'requirements-realtime.txt',
             ('realtime-ws', 'elevenlabs', None): 'requirements-realtime-elevenlabs.txt',
             ('cohere-transcribe', None, None): 'requirements-cohere-transcribe.txt',
+            ('cohere-transcribe-2', None, None): 'requirements-cohere-transcribe-2.txt',
             ('onnx-asr', None, None): 'requirements-onnx-asr.txt',
             ('onnx-asr', None, 'gpu'): 'requirements-onnx-asr-gpu.txt',
             ('faster-whisper', None, None): 'requirements-faster-whisper.txt',
