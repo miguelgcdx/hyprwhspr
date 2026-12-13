@@ -3,11 +3,14 @@ REST API transcription backend.
 
 Posts recorded audio as WAV to a user-configured HTTP endpoint (any
 OpenAI-compatible transcription API) and returns the transcript.
-Stateless: configuration is re-read on every request.
+Configuration is re-read on every request. The only state kept between
+takes is a keep-alive connection pool, so warm takes skip TCP and TLS setup.
 """
 
 import json
+import queue
 import re
+import threading
 import time
 from typing import Optional
 
@@ -47,6 +50,19 @@ except ImportError:
 # 44.1/48 kHz) nearly triples the request body without improving transcripts.
 UPLOAD_SAMPLE_RATE = 16000
 
+# Hedge delay, from 50 ElevenLabs scribe takes on a lossy link: replies took
+# 0.8-2.4 s up to 34 s of audio and 3.6 s for 62 s, while network stalls took
+# 6-19 s. max(2.5, 1.5 + 0.05 x seconds) clears every normal reply (62 s -> 4.6 s)
+# and fires early enough that a stalled take still lands in about 4 s.
+HEDGE_MIN_DELAY = 2.5
+HEDGE_BASE_DELAY = 1.5
+HEDGE_DELAY_PER_AUDIO_SECOND = 0.05
+
+
+def hedge_delay_for(audio_seconds):
+    """Seconds to wait for a response before sending the hedged duplicate."""
+    return max(HEDGE_MIN_DELAY, HEDGE_BASE_DELAY + HEDGE_DELAY_PER_AUDIO_SECOND * audio_seconds)
+
 from .base import TranscriptionBackend
 
 
@@ -62,6 +78,63 @@ def _safe_error(exc):
     return f'{type(exc).__name__}: {text}' if text else type(exc).__name__
 
 
+class _Connection:
+    """A requests session and whether it has already served a request.
+
+    Only a warm session can hand out a pooled connection the server has
+    since closed, so only a warm session earns the stale-connection retry.
+    """
+
+    def __init__(self, session):
+        self.session = session
+        self.warm = False
+
+    def close(self):
+        try:
+            self.session.close()
+        except Exception:
+            pass
+
+
+class _Attempt:
+    """One in-flight POST of a hedged pair, run on its own thread and session.
+
+    The thread reports its outcome on the shared queue unless the take has
+    already been decided, in which case it closes its response and session.
+    """
+
+    def __init__(self, label, connection):
+        self.label = label
+        self.connection = connection
+        self.started = time.monotonic()
+        self.response = None
+        self.error = None
+        self.done = False
+        self.abandoned = False
+        self.lock = threading.Lock()
+
+    @property
+    def succeeded(self):
+        return self.response is not None and self.response.status_code == 200
+
+    def discard(self):
+        """Release a losing attempt: now if it finished, else when it does."""
+        with self.lock:
+            if not self.done:
+                self.abandoned = True
+                return
+        _close_response(self.response)
+        self.connection.close()
+
+
+def _close_response(response):
+    if response is not None:
+        try:
+            response.close()
+        except Exception:
+            pass
+
+
 class RestApiBackend(TranscriptionBackend):
     """Remote REST endpoint backend (no local model, no model lock)."""
 
@@ -71,6 +144,10 @@ class RestApiBackend(TranscriptionBackend):
     def __init__(self, manager):
         super().__init__(manager)
         self._requests = None
+        # Keep-alive pool reused across takes. Only the thread running
+        # transcribe() takes it out of or puts it back in this slot; a request
+        # in flight owns its connection until the take is decided.
+        self._pooled = None
 
     def _requests_client(self):
         """Load the REST-only dependency when this backend is actually used."""
@@ -236,6 +313,140 @@ class RestApiBackend(TranscriptionBackend):
                 log(f'WARNING: [REST] Ignoring {reason} rest_fallback_endpoint_urls entry at index {index}')
         return endpoints
 
+    def _new_session(self):
+        return self._requests_client().Session()
+
+    def _checkout(self):
+        """The pooled connection, or a fresh one; the caller owns it until _checkin."""
+        connection, self._pooled = self._pooled, None
+        return connection or _Connection(self._new_session())
+
+    def _checkin(self, connection):
+        """Make ``connection`` the pool for the next take, closing any it replaces."""
+        if self._pooled is not None and self._pooled is not connection:
+            self._pooled.close()
+        self._pooled = connection
+
+    def _post(self, connection, url, request):
+        """POST once, retrying once on a fresh connection if a pooled one was stale.
+
+        A server may close an idle keep-alive connection just as it is reused;
+        that surfaces as a ConnectionError before any response. A connect
+        timeout opened a new connection already, so it is not retried here.
+        """
+        requests = self._requests_client()
+        try:
+            response = connection.session.post(url, **request)
+        except requests.exceptions.ConnectTimeout:
+            raise
+        except requests.exceptions.ConnectionError as exc:
+            if not connection.warm:
+                raise
+            log(f'WARNING: [REST] Pooled connection failed ({_safe_error(exc)}); '
+                'retrying once on a fresh connection')
+            connection.warm = False
+            connection.close()
+            response = connection.session.post(url, **request)
+        connection.warm = True
+        return response
+
+    def _run_attempt(self, attempt, url, request, results):
+        try:
+            attempt.response = self._post(attempt.connection, url, request)
+        except Exception as exc:
+            attempt.error = exc
+        with attempt.lock:
+            attempt.done = True
+            abandoned = attempt.abandoned
+        if abandoned:
+            _close_response(attempt.response)
+            attempt.connection.close()
+        else:
+            results.put(attempt)
+
+    def _start_attempt(self, label, connection, url, request, results):
+        attempt = _Attempt(label, connection)
+        threading.Thread(target=self._run_attempt, args=(attempt, url, request, results),
+                         name=f'rest-{label}', daemon=True).start()
+        return attempt
+
+    def _send(self, url, request, hedge):
+        """POST ``request`` to ``url``; return the response or raise like requests.post.
+
+        ``hedge['delay']`` is the seconds to wait before sending one duplicate
+        on a separate fresh connection, or None to send only one request. The
+        first 200 response wins; if neither succeeds, the first request's
+        outcome is used, as without hedging. The loser is discarded unread
+        and the hedge budget is spent, so a take sends at most one duplicate.
+        """
+        delay = hedge.get('delay')
+        timeout = request.get('timeout')
+        if delay is None or (isinstance(timeout, (int, float)) and delay >= timeout):
+            connection = self._checkout()
+            try:
+                return self._post(connection, url, request)
+            finally:
+                self._checkin(connection)
+
+        results = queue.Queue()
+        primary = self._start_attempt('primary', self._checkout(), url, request, results)
+        try:
+            first = results.get(timeout=delay)
+        except queue.Empty:
+            first = None
+        if first is not None:
+            self._checkin(primary.connection)
+            if first.error is not None:
+                raise first.error
+            return first.response
+
+        hedge['delay'] = None
+        elapsed = time.monotonic() - primary.started
+        hedge_request = dict(request)
+        if isinstance(timeout, (int, float)):
+            # Keep the take inside the configured timeout, give or take one second.
+            hedge_request['timeout'] = max(1.0, timeout - elapsed)
+        log(f'[REST] Hedged request sent after {elapsed:.2f}s (no response yet)')
+        duplicate = self._start_attempt('hedge', _Connection(self._new_session()), url,
+                                        hedge_request, results)
+
+        finished = []
+        winner = None
+        while len(finished) < 2:
+            attempt = results.get()
+            finished.append(attempt)
+            if attempt.succeeded:
+                winner = attempt
+                break
+        if winner is None:
+            winner = primary
+        loser = duplicate if winner is primary else primary
+
+        now = time.monotonic()
+        if winner.succeeded:
+            pending = '' if loser in finished else ', other still pending'
+            log(f'[REST] Hedge outcome: {winner.label} request won '
+                f'({now - winner.started:.2f}s after it was sent{pending})')
+        else:
+            log('[REST] Hedge outcome: both requests failed; using the primary result')
+        loser.discard()
+        self._checkin(winner.connection)
+        if winner.error is not None:
+            raise winner.error
+        return winner.response
+
+    def _hedge_delay(self, audio_seconds):
+        """Configured hedge delay for this take, or None when hedging is off."""
+        if self.config.get_setting('rest_hedge_enabled', True) is False:
+            return None
+        override = self.config.get_setting('rest_hedge_delay', None)
+        if override is None:
+            return hedge_delay_for(audio_seconds)
+        if isinstance(override, bool) or not isinstance(override, (int, float)) or override <= 0:
+            log('WARNING: rest_hedge_delay must be a positive number of seconds; using the automatic delay')
+            return hedge_delay_for(audio_seconds)
+        return float(override)
+
     @staticmethod
     def _downsample_for_upload(audio_data, sample_rate):
         """Return ``(audio, rate)`` at no more than UPLOAD_SAMPLE_RATE.
@@ -400,6 +611,11 @@ class RestApiBackend(TranscriptionBackend):
                     for k, v in data.items())
                 log(f'[REST] Request params: {param_summary}')
 
+            request = {'files': files, 'data': data, 'headers': headers,
+                       'timeout': timeout, 'allow_redirects': allow_redirects}
+            # One hedge per take, whichever endpoint it lands on.
+            hedge = {'delay': self._hedge_delay(audio_duration)}
+
             # Send the request, advancing to the next endpoint only when the
             # server never got the audio (connection errors, including connect
             # timeouts) or refused it (HTTP 429/5xx). A read timeout means the
@@ -409,8 +625,7 @@ class RestApiBackend(TranscriptionBackend):
                 try:
                     log(f'[REST] Sending request to {redact_url(request_url)}...')
                     start_time = time.time()
-                    response = requests.post(request_url, files=files, data=data, headers=headers,
-                                             timeout=timeout, allow_redirects=allow_redirects)
+                    response = self._send(request_url, request, hedge)
                     response_time = time.time() - start_time
                     log(f'[REST] Response received in {response_time:.2f}s (status: {response.status_code})')
                 except requests.exceptions.ConnectionError as exc:

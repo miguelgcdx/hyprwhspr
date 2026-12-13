@@ -7,6 +7,8 @@ touches the network, the user's config, or the credential store.
 import io
 import json
 import sys
+import threading
+import time
 import types
 import unittest
 import wave
@@ -19,7 +21,7 @@ import requests
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib" / "src"))
 
-from backends.rest_api_backend import RestApiBackend  # noqa: E402
+from backends.rest_api_backend import RestApiBackend, hedge_delay_for  # noqa: E402
 
 PRIMARY = "https://primary.test/v1/audio/transcriptions"
 FALLBACK = "https://fallback.test/v1/audio/transcriptions"
@@ -80,7 +82,7 @@ class RestApiFailoverTests(unittest.TestCase):
 
     def test_primary_success_does_not_call_fallback(self):
         backend = self.backend()
-        with mock.patch.object(requests, "post", return_value=response()) as post:
+        with mock.patch.object(requests.Session, "post", return_value=response()) as post:
             self.assertEqual(self.transcribe(backend), "hello")
         self.assertEqual(post.call_count, 1)
         self.assertEqual(attempted_urls(post), [PRIMARY])
@@ -91,7 +93,7 @@ class RestApiFailoverTests(unittest.TestCase):
         for failure in (requests.ConnectionError("down"), requests.ConnectTimeout("slow")):
             with self.subTest(failure=type(failure).__name__):
                 backend = self.backend()
-                with mock.patch.object(requests, "post", side_effect=[failure, response()]) as post:
+                with mock.patch.object(requests.Session, "post", side_effect=[failure, response()]) as post:
                     self.assertEqual(self.transcribe(backend), "hello")
                 self.assertEqual(attempted_urls(post), [PRIMARY, FALLBACK])
 
@@ -101,7 +103,7 @@ class RestApiFailoverTests(unittest.TestCase):
         for failure in (requests.exceptions.HTTPError("bad"), requests.exceptions.InvalidURL("bad")):
             with self.subTest(failure=type(failure).__name__):
                 backend = self.backend()
-                with mock.patch.object(requests, "post", side_effect=failure) as post:
+                with mock.patch.object(requests.Session, "post", side_effect=failure) as post:
                     self.assertEqual(self.transcribe(backend), "")
                 self.assertEqual(attempted_urls(post), [PRIMARY])
 
@@ -111,7 +113,7 @@ class RestApiFailoverTests(unittest.TestCase):
         for status in (429, 500, 503):
             with self.subTest(status=status):
                 backend = self.backend()
-                with mock.patch.object(requests, "post", side_effect=[response(status), response()]) as post:
+                with mock.patch.object(requests.Session, "post", side_effect=[response(status), response()]) as post:
                     self.assertEqual(self.transcribe(backend), "hello")
                 self.assertEqual(attempted_urls(post), [PRIMARY, FALLBACK])
 
@@ -119,7 +121,7 @@ class RestApiFailoverTests(unittest.TestCase):
         for status in (400, 401, 403, 404):
             with self.subTest(status=status):
                 backend = self.backend()
-                with mock.patch.object(requests, "post", return_value=response(status)) as post:
+                with mock.patch.object(requests.Session, "post", return_value=response(status)) as post:
                     self.assertEqual(self.transcribe(backend), "")
                 self.assertEqual(attempted_urls(post), [PRIMARY])
 
@@ -129,13 +131,13 @@ class RestApiFailoverTests(unittest.TestCase):
         bad = response()
         bad.json.side_effect = ValueError("not json")
         backend = self.backend()
-        with mock.patch.object(requests, "post", return_value=bad) as post:
+        with mock.patch.object(requests.Session, "post", return_value=bad) as post:
             self.assertEqual(self.transcribe(backend), "")
         self.assertEqual(attempted_urls(post), [PRIMARY])
 
     def test_unsupported_success_payload_does_not_fail_over(self):
         backend = self.backend()
-        with mock.patch.object(requests, "post", return_value=response(payload={"unexpected": 1})) as post:
+        with mock.patch.object(requests.Session, "post", return_value=response(payload={"unexpected": 1})) as post:
             self.assertEqual(self.transcribe(backend), "")
         self.assertEqual(attempted_urls(post), [PRIMARY])
 
@@ -146,7 +148,7 @@ class RestApiFailoverTests(unittest.TestCase):
             with self.subTest(key=key):
                 backend = self.backend()
                 with mock.patch.object(
-                        requests, "post",
+                        requests.Session, "post",
                         side_effect=[requests.ConnectTimeout("slow"), response(payload={key: "hi"})]) as post:
                     self.assertEqual(self.transcribe(backend), "hi")
                 self.assertEqual(attempted_urls(post), [PRIMARY, FALLBACK])
@@ -157,7 +159,7 @@ class RestApiFailoverTests(unittest.TestCase):
         backend = self.backend(rest_fallback_endpoint_urls="not-a-list")
         with mock.patch("backends.rest_api_backend.log") as logger:
             backend.initialize()
-        with mock.patch.object(requests, "post", side_effect=requests.ConnectionError("down")) as post:
+        with mock.patch.object(requests.Session, "post", side_effect=requests.ConnectionError("down")) as post:
             self.assertEqual(self.transcribe(backend), "")
         self.assertEqual(attempted_urls(post), [PRIMARY])
         messages = [str(call.args[0]) for call in logger.call_args_list if call.args]
@@ -170,7 +172,7 @@ class RestApiFailoverTests(unittest.TestCase):
             rest_endpoint_url=padded_primary,
             rest_fallback_endpoint_urls=[PRIMARY, FALLBACK],
         )
-        with mock.patch.object(requests, "post",
+        with mock.patch.object(requests.Session, "post",
                                side_effect=[requests.ConnectTimeout("slow"), response()]) as post:
             self.assertEqual(self.transcribe(backend), "hello")
         # The padded primary is attempted stripped, and the clean fallback that
@@ -198,7 +200,7 @@ class RestApiFailoverTests(unittest.TestCase):
         )
         with mock.patch("backends.rest_api_backend.log") as logger:
             backend.initialize()
-            with mock.patch.object(requests, "post",
+            with mock.patch.object(requests.Session, "post",
                                    side_effect=[requests.ConnectionError("down"), response(429),
                                                 response(429), response()]) as post:
                 self.assertEqual(self.transcribe(backend), "hello")
@@ -215,7 +217,7 @@ class RestApiFailoverTests(unittest.TestCase):
         backend = self.backend(rest_fallback_endpoint_urls=[FALLBACK, FALLBACK])
         with mock.patch("backends.rest_api_backend.log") as logger:
             backend.initialize()
-            with mock.patch.object(requests, "post",
+            with mock.patch.object(requests.Session, "post",
                                    side_effect=[requests.ConnectionError("down"), response()]) as post:
                 self.assertEqual(self.transcribe(backend), "hello")
         self.assertEqual(attempted_urls(post), [PRIMARY, FALLBACK])
@@ -229,13 +231,13 @@ class RestApiFailoverTests(unittest.TestCase):
     def test_read_timeout_does_not_fail_over(self):
         # The server already has the audio; a retry would transcribe it twice.
         backend = self.backend()
-        with mock.patch.object(requests, "post", side_effect=requests.ReadTimeout("slow")) as post:
+        with mock.patch.object(requests.Session, "post", side_effect=requests.ReadTimeout("slow")) as post:
             self.assertEqual(self.transcribe(backend), "")
         self.assertEqual(attempted_urls(post), [PRIMARY])
 
     def test_hostless_fallback_is_skipped_and_chain_continues(self):
         backend = self.backend(rest_fallback_endpoint_urls=["https://", "http://:0/x", FALLBACK])
-        with mock.patch.object(requests, "post",
+        with mock.patch.object(requests.Session, "post",
                                side_effect=[requests.ConnectionError("down"), response()]) as post:
             self.assertEqual(self.transcribe(backend), "hello")
         self.assertEqual(attempted_urls(post), [PRIMARY, FALLBACK])
@@ -243,7 +245,7 @@ class RestApiFailoverTests(unittest.TestCase):
     def test_case_and_trailing_slash_variants_are_one_endpoint(self):
         backend = self.backend(rest_fallback_endpoint_urls=[
             "https://PRIMARY.test/v1/audio/transcriptions/", FALLBACK])
-        with mock.patch.object(requests, "post",
+        with mock.patch.object(requests.Session, "post",
                                side_effect=[requests.ConnectionError("down"), response()]) as post:
             self.assertEqual(self.transcribe(backend), "hello")
         self.assertEqual(attempted_urls(post), [PRIMARY, FALLBACK])
@@ -256,7 +258,7 @@ class RestApiFailoverTests(unittest.TestCase):
                 backend = self.backend(rest_fallback_endpoint_urls=[plain, FALLBACK], **settings)
                 with mock.patch("backends.rest_api_backend.log") as logger:
                     backend.initialize()
-                with mock.patch.object(requests, "post",
+                with mock.patch.object(requests.Session, "post",
                                        side_effect=[requests.ConnectionError("down"), response()]) as post:
                     self.assertEqual(self.transcribe(backend), "hello")
                 self.assertEqual(attempted_urls(post), [PRIMARY, FALLBACK])
@@ -268,7 +270,7 @@ class RestApiFailoverTests(unittest.TestCase):
         for settings in ({}, {"rest_api_key": "k", "rest_endpoint_url": "http://primary.test/v1"}):
             with self.subTest(settings=settings):
                 backend = self.backend(rest_fallback_endpoint_urls=[plain], **settings)
-                with mock.patch.object(requests, "post",
+                with mock.patch.object(requests.Session, "post",
                                        side_effect=[requests.ConnectionError("down"), response()]) as post:
                     self.assertEqual(self.transcribe(backend), "hello")
                 self.assertEqual(attempted_urls(post)[1], plain)
@@ -281,7 +283,7 @@ class RestApiFailoverTests(unittest.TestCase):
         self.assertTrue(any("Ignoring invalid" in m for m in init_messages), init_messages)
         self.assertTrue(any("Fallbacks: " + FALLBACK in m for m in init_messages), init_messages)
         with mock.patch("backends.rest_api_backend.log") as logger:
-            with mock.patch.object(requests, "post", return_value=response()):
+            with mock.patch.object(requests.Session, "post", return_value=response()):
                 self.transcribe(backend)
         self.assertFalse(any("Ignoring" in str(c.args[0]) for c in logger.call_args_list if c.args))
 
@@ -290,7 +292,7 @@ class RestApiFailoverTests(unittest.TestCase):
             "HTTPSConnectionPool(host='primary.test', port=443): Max retries exceeded "
             "with url: /v1/audio/transcriptions?key=leak-query (Caused by NameResolutionError)")
         backend = self.backend(rest_fallback_endpoint_urls=[])
-        with mock.patch.object(requests, "post", side_effect=error):
+        with mock.patch.object(requests.Session, "post", side_effect=error):
             with mock.patch("backends.rest_api_backend.log") as logger:
                 self.assertEqual(self.transcribe(backend), "")
         joined = "\n".join(str(c.args[0]) for c in logger.call_args_list if c.args)
@@ -307,7 +309,7 @@ class RestApiFailoverTests(unittest.TestCase):
     def test_retryable_http_status_closes_response_before_failover(self):
         rejected = response(503)
         backend = self.backend()
-        with mock.patch.object(requests, "post", side_effect=[rejected, response()]) as post:
+        with mock.patch.object(requests.Session, "post", side_effect=[rejected, response()]) as post:
             self.assertEqual(self.transcribe(backend), "hello")
         rejected.close.assert_called_once()
         self.assertEqual(attempted_urls(post), [PRIMARY, FALLBACK])
@@ -316,13 +318,13 @@ class RestApiFailoverTests(unittest.TestCase):
 
     def test_exhausted_endpoints_return_empty_transcript(self):
         backend = self.backend()
-        with mock.patch.object(requests, "post", side_effect=[requests.ConnectTimeout("slow"), response(503)]) as post:
+        with mock.patch.object(requests.Session, "post", side_effect=[requests.ConnectTimeout("slow"), response(503)]) as post:
             self.assertEqual(self.transcribe(backend), "")
         self.assertEqual(attempted_urls(post), [PRIMARY, FALLBACK])
 
     def test_exhausted_transport_errors_return_empty_transcript(self):
         backend = self.backend()
-        with mock.patch.object(requests, "post",
+        with mock.patch.object(requests.Session, "post",
                                side_effect=[requests.ConnectionError("a"), requests.ConnectionError("b")]) as post:
             self.assertEqual(self.transcribe(backend), "")
         self.assertEqual(attempted_urls(post), [PRIMARY, FALLBACK])
@@ -331,7 +333,7 @@ class RestApiFailoverTests(unittest.TestCase):
 
     def test_request_is_prepared_once_and_reused_across_attempts(self):
         backend = self.backend()
-        with mock.patch.object(requests, "post", side_effect=[requests.ConnectTimeout("slow"), response()]) as post:
+        with mock.patch.object(requests.Session, "post", side_effect=[requests.ConnectTimeout("slow"), response()]) as post:
             self.transcribe(backend)
         backend._numpy_to_wav_bytes.assert_called_once()
         first, second = post.call_args_list
@@ -347,7 +349,7 @@ class RestApiFailoverTests(unittest.TestCase):
             language="en",
             whisper_prompt="preserve this prompt",
         )
-        with mock.patch.object(requests, "post", side_effect=[requests.ConnectTimeout("slow"), response()]) as post:
+        with mock.patch.object(requests.Session, "post", side_effect=[requests.ConnectTimeout("slow"), response()]) as post:
             self.assertEqual(self.transcribe(backend), "hello")
         first, second = post.call_args_list
         for call in (first, second):
@@ -369,7 +371,7 @@ class RestApiFailoverTests(unittest.TestCase):
         for name, (side_effect, reason) in scenarios.items():
             with self.subTest(scenario=name):
                 backend = self.backend(rest_api_key="super-secret-key")
-                with mock.patch.object(requests, "post", side_effect=side_effect):
+                with mock.patch.object(requests.Session, "post", side_effect=side_effect):
                     with mock.patch("backends.rest_api_backend.log") as logger:
                         self.transcribe(backend)
                 joined = "\n".join(str(call.args[0]) for call in logger.call_args_list if call.args)
@@ -450,7 +452,7 @@ class RestApiFailoverTests(unittest.TestCase):
             with self.subTest(scenario=name):
                 backend = self.backend(rest_endpoint_url=primary,
                                        rest_fallback_endpoint_urls=[fallback])
-                with mock.patch.object(requests, "post", side_effect=side_effect) as post:
+                with mock.patch.object(requests.Session, "post", side_effect=side_effect) as post:
                     with mock.patch("backends.rest_api_backend.log") as logger:
                         self.assertEqual(self.transcribe(backend), "hello")
                 # The request still uses the exact configured URLs.
@@ -497,7 +499,7 @@ class RestApiFailoverTests(unittest.TestCase):
         primary = "https://primary.test/v1/audio/transcriptions"
         backend = self.backend(rest_endpoint_url=primary,
                                rest_fallback_endpoint_urls=[])
-        with mock.patch.object(requests, "post", side_effect=error):
+        with mock.patch.object(requests.Session, "post", side_effect=error):
             with mock.patch("backends.rest_api_backend.log") as logger:
                 self.assertEqual(self.transcribe(backend), "")
         return "\n".join(str(c.args[0]) for c in logger.call_args_list if c.args)
@@ -545,7 +547,7 @@ class RestApiRequestShapeTests(unittest.TestCase):
     def sent(self, backend, credential=None, **transcribe_kwargs):
         """Transcribe once and return the kwargs of the single POST."""
         with mock.patch("backends.rest_api_backend.get_credential", return_value=credential):
-            with mock.patch.object(requests, "post", return_value=response()) as post:
+            with mock.patch.object(requests.Session, "post", return_value=response()) as post:
                 self.assertEqual(backend.transcribe(np.zeros(160, dtype=np.float32), **transcribe_kwargs), "hello")
         return post.call_args.kwargs
 
@@ -653,7 +655,7 @@ class RestApiRequestShapeTests(unittest.TestCase):
     def dictation_result(self, payload):
         backend = self.backend(rest_api_provider="assemblyai")
         with mock.patch("backends.rest_api_backend.get_credential", return_value="aai-key"):
-            with mock.patch.object(requests, "post", return_value=response(payload=payload)):
+            with mock.patch.object(requests.Session, "post", return_value=response(payload=payload)):
                 return backend.transcribe(np.zeros(160, dtype=np.float32))
 
     def test_dictation_returns_the_cleaned_up_text(self):
@@ -668,7 +670,7 @@ class RestApiRequestShapeTests(unittest.TestCase):
 
     def test_other_providers_ignore_llm_response(self):
         with mock.patch("backends.rest_api_backend.get_credential", return_value="the-key"):
-            with mock.patch.object(requests, "post",
+            with mock.patch.object(requests.Session, "post",
                                    return_value=response(payload={"text": "raw", "llm_response": "clean"})):
                 self.assertEqual(self.backend(rest_api_provider="openai").transcribe(np.zeros(160, dtype=np.float32)),
                                  "raw")
@@ -717,7 +719,7 @@ class RestApiUploadRateTests(unittest.TestCase):
         backend = RestApiBackend(Manager(Config(rest_fallback_endpoint_urls=[], rest_api_provider=provider)))
         backend._requests = requests
         with mock.patch("backends.rest_api_backend.get_credential", return_value="key"):
-            with mock.patch.object(requests, "post", return_value=response()) as post:
+            with mock.patch.object(requests.Session, "post", return_value=response()) as post:
                 self.assertEqual(backend.transcribe(audio, sample_rate=sample_rate), "hello")
         files = post.call_args.kwargs["files"]
         name, wav_bytes, mime = files.get("file") or files["audio"]
@@ -770,3 +772,238 @@ class RestApiUploadRateTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakeTransport:
+    """Scripted stand-in for requests sessions: no sockets, no network.
+
+    Each POST takes the next step in order. A step is a response, an exception
+    to raise, or ``(gate, outcome)``: the POST blocks until ``gate`` is set.
+    """
+
+    def __init__(self, *steps):
+        self.steps = list(steps)
+        self.sessions = []
+        self.calls = []  # (session, url, kwargs, monotonic time, thread name)
+        self.lock = threading.Lock()
+
+    def new_session(self):
+        session = FakeSession(self)
+        self.sessions.append(session)
+        return session
+
+    def post(self, session, url, kwargs):
+        with self.lock:
+            self.calls.append((session, url, kwargs, time.monotonic(), threading.current_thread().name))
+            step = self.steps.pop(0)
+        if isinstance(step, tuple):
+            gate, step = step
+            assert gate.wait(5), "test gate never opened"
+        if isinstance(step, BaseException):
+            raise step
+        return step
+
+
+class FakeSession:
+    def __init__(self, transport):
+        self.transport = transport
+        self.closed = threading.Event()
+
+    def post(self, url, **kwargs):
+        return self.transport.post(self, url, kwargs)
+
+    def close(self):
+        self.closed.set()
+
+
+class RestApiConnectionTests(unittest.TestCase):
+    """Keep-alive pool, stale-connection retry and the hedged duplicate."""
+
+    def backend(self, transport, **settings):
+        settings.setdefault("rest_fallback_endpoint_urls", [])
+        backend = RestApiBackend(Manager(Config(**settings)))
+        backend._requests = requests
+        backend._numpy_to_wav_bytes = mock.Mock(return_value=b"wav-bytes")
+        backend._new_session = transport.new_session
+        return backend
+
+    def transcribe(self, backend):
+        with mock.patch("backends.rest_api_backend.log") as logger:
+            text = backend.transcribe(np.zeros(160, dtype=np.float32))
+        return text, "\n".join(str(call.args[0]) for call in logger.call_args_list)
+
+    # -- keep-alive pool -----------------------------------------------
+
+    def test_session_is_reused_across_takes(self):
+        transport = FakeTransport(response(), response())
+        backend = self.backend(transport)
+        self.assertEqual(self.transcribe(backend)[0], "hello")
+        self.assertEqual(self.transcribe(backend)[0], "hello")
+        self.assertEqual(len(transport.sessions), 1)
+        self.assertIs(transport.calls[0][0], transport.calls[1][0])
+        self.assertFalse(transport.sessions[0].closed.is_set())
+
+    def test_stale_pooled_connection_is_retried_once_on_fresh_connection(self):
+        transport = FakeTransport(response(), requests.ConnectionError("reset"), response())
+        backend = self.backend(transport)
+        self.transcribe(backend)
+        text, logs = self.transcribe(backend)
+        self.assertEqual(text, "hello")
+        self.assertEqual([call[1] for call in transport.calls], [PRIMARY] * 3)
+        # close() drops the pooled sockets, so the retry dials a new connection.
+        self.assertTrue(transport.sessions[0].closed.is_set())
+        self.assertIn("retrying once on a fresh connection", logs)
+
+    def test_stale_retry_happens_only_once(self):
+        transport = FakeTransport(response(), requests.ConnectionError("reset"),
+                                  requests.ConnectionError("still down"), response())
+        backend = self.backend(transport, rest_fallback_endpoint_urls=[FALLBACK])
+        self.transcribe(backend)
+        self.assertEqual(self.transcribe(backend)[0], "hello")
+        self.assertEqual([call[1] for call in transport.calls], [PRIMARY, PRIMARY, PRIMARY, FALLBACK])
+
+    def test_cold_connection_error_and_connect_timeout_are_not_retried(self):
+        for failure in (requests.ConnectionError("down"), requests.ConnectTimeout("slow")):
+            with self.subTest(failure=type(failure).__name__):
+                transport = FakeTransport(response(), failure)
+                backend = self.backend(transport)
+                if isinstance(failure, requests.ConnectTimeout):
+                    self.transcribe(backend)  # warm the pool first
+                else:
+                    transport.steps.pop(0)
+                text, logs = self.transcribe(backend)
+                self.assertEqual(text, "")
+                self.assertNotIn("retrying once", logs)
+                self.assertEqual(transport.steps, [])
+
+    # -- hedged duplicate ----------------------------------------------
+
+    def test_fast_response_sends_no_hedge(self):
+        transport = FakeTransport(response())
+        text, logs = self.transcribe(self.backend(transport, rest_hedge_delay=0.05))
+        self.assertEqual(text, "hello")
+        self.assertEqual(len(transport.calls), 1)
+        self.assertNotIn("Hedged", logs)
+
+    def test_fast_failure_before_delay_keeps_old_error(self):
+        transport = FakeTransport(response(503))
+        text, logs = self.transcribe(self.backend(transport, rest_hedge_delay=5))
+        self.assertEqual(text, "")
+        self.assertEqual(len(transport.calls), 1)
+        self.assertIn("status 503", logs)
+
+    def test_hedge_fires_only_after_delay_and_first_success_wins(self):
+        release_primary = threading.Event()
+        late = response(payload={"text": "primary"})
+        transport = FakeTransport((release_primary, late), response(payload={"text": "hedged"}))
+        backend = self.backend(transport, rest_hedge_delay=0.2)
+        try:
+            text, logs = self.transcribe(backend)
+        finally:
+            release_primary.set()
+        self.assertEqual(text, "hedged")
+        (primary_session, _, _, sent, _), (hedge_session, url, kwargs, hedged_at, _) = transport.calls
+        self.assertGreaterEqual(hedged_at - sent, 0.2)
+        self.assertIsNot(hedge_session, primary_session)  # separate fresh connection
+        self.assertEqual(url, PRIMARY)
+        self.assertLessEqual(kwargs["timeout"], 30)
+        self.assertIn("Hedged request sent after", logs)
+        self.assertIn("hedge request won", logs)
+        # The loser finishes later: its response and connection are released unread.
+        self.assertTrue(primary_session.closed.wait(5))
+        late.close.assert_called()
+        late.json.assert_not_called()
+        # The winning, warm connection becomes the pool for the next take.
+        transport.steps.append(response())
+        self.assertEqual(self.transcribe(backend)[0], "hello")
+        self.assertIs(transport.calls[-1][0], hedge_session)
+
+    def test_primary_can_still_win_after_hedge_is_sent(self):
+        release_primary, release_hedge = threading.Event(), threading.Event()
+        hedge_reply = response(payload={"text": "hedged"})
+        transport = FakeTransport((release_primary, response(payload={"text": "primary"})),
+                                  (release_hedge, hedge_reply))
+        backend = self.backend(transport, rest_hedge_delay=0.05)
+        threading.Timer(0.2, release_primary.set).start()
+        try:
+            text, logs = self.transcribe(backend)
+        finally:
+            release_hedge.set()
+        self.assertEqual(text, "primary")
+        self.assertIn("primary request won", logs)
+        self.assertTrue(transport.calls[1][0].closed.wait(5))
+        hedge_reply.close.assert_called()
+        hedge_reply.json.assert_not_called()
+
+    def test_failed_first_reply_waits_for_the_other(self):
+        release_primary = threading.Event()
+        rejected = response(503)
+        transport = FakeTransport((release_primary, response(payload={"text": "primary"})), rejected)
+        backend = self.backend(transport, rest_hedge_delay=0.05)
+        # Primary answers only after the hedge's 503 has been reported.
+        threading.Timer(0.3, release_primary.set).start()
+        text, logs = self.transcribe(backend)
+        self.assertEqual(text, "primary")
+        self.assertEqual(len(transport.calls), 2)
+        self.assertIn("primary request won", logs)
+        rejected.close.assert_called()
+
+    def test_both_failing_keeps_primary_error(self):
+        release_primary = threading.Event()
+        transport = FakeTransport((release_primary, requests.ReadTimeout("slow")), response(503))
+        backend = self.backend(transport, rest_hedge_delay=0.05)
+        threading.Timer(0.3, release_primary.set).start()
+        text, logs = self.transcribe(backend)
+        self.assertEqual(text, "")
+        self.assertIn("timed out after 30s", logs)
+        self.assertIn("both requests failed", logs)
+        self.assertEqual(len(transport.calls), 2)
+
+    def test_one_hedge_per_take_across_fallbacks(self):
+        gate_a, gate_b = threading.Event(), threading.Event()
+        release_fallback = threading.Event()
+        transport = FakeTransport((gate_a, requests.ConnectionError("down")),
+                                  (gate_b, requests.ConnectionError("down")),
+                                  (release_fallback, response(payload={"text": "fallback"})))
+        backend = self.backend(transport, rest_hedge_delay=0.05, rest_fallback_endpoint_urls=[FALLBACK])
+        threading.Timer(0.2, lambda: (gate_a.set(), gate_b.set())).start()
+        threading.Timer(0.5, release_fallback.set).start()
+        text, logs = self.transcribe(backend)
+        self.assertEqual(text, "fallback")
+        self.assertEqual([call[1] for call in transport.calls], [PRIMARY, PRIMARY, FALLBACK])
+        self.assertEqual(logs.count("Hedged request sent"), 1)
+
+    def test_hedge_disabled_keeps_single_blocking_request(self):
+        release_primary = threading.Event()
+        threading.Timer(0.2, release_primary.set).start()
+        transport = FakeTransport((release_primary, response()))
+        backend = self.backend(transport, rest_hedge_enabled=False, rest_hedge_delay=0.01)
+        text, logs = self.transcribe(backend)
+        self.assertEqual(text, "hello")
+        self.assertEqual(len(transport.calls), 1)
+        self.assertEqual(transport.calls[0][4], threading.current_thread().name)
+        self.assertNotIn("Hedge", logs)
+
+    def test_no_hedge_when_delay_reaches_timeout(self):
+        release_primary = threading.Event()
+        threading.Timer(0.2, release_primary.set).start()
+        transport = FakeTransport((release_primary, response()))
+        backend = self.backend(transport, rest_timeout=1, rest_hedge_delay=1)
+        self.assertEqual(self.transcribe(backend)[0], "hello")
+        self.assertEqual(len(transport.calls), 1)
+
+    # -- delay ---------------------------------------------------------
+
+    def test_automatic_delay_scales_with_audio_length(self):
+        self.assertEqual(hedge_delay_for(0), 2.5)
+        self.assertEqual(hedge_delay_for(20), 2.5)
+        self.assertAlmostEqual(hedge_delay_for(62), 4.6)
+
+    def test_invalid_delay_override_falls_back_to_automatic(self):
+        for value in (0, -1, "3", True):
+            with self.subTest(value=value):
+                backend = self.backend(FakeTransport(), rest_hedge_delay=value)
+                with mock.patch("backends.rest_api_backend.log") as logger:
+                    self.assertEqual(backend._hedge_delay(62), hedge_delay_for(62))
+                logger.assert_called_once()
+        self.assertEqual(self.backend(FakeTransport(), rest_hedge_delay=1)._hedge_delay(62), 1.0)
