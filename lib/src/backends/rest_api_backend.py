@@ -38,6 +38,15 @@ try:
 except ImportError:
     from provider_registry import get_provider
 
+try:
+    from ..audio_resampler import resample_audio
+except ImportError:
+    from audio_resampler import resample_audio
+
+# Speech-to-text APIs work at 16 kHz; uploading the mic's native rate (often
+# 44.1/48 kHz) nearly triples the request body without improving transcripts.
+UPLOAD_SAMPLE_RATE = 16000
+
 from .base import TranscriptionBackend
 
 
@@ -227,6 +236,22 @@ class RestApiBackend(TranscriptionBackend):
                 log(f'WARNING: [REST] Ignoring {reason} rest_fallback_endpoint_urls entry at index {index}')
         return endpoints
 
+    @staticmethod
+    def _downsample_for_upload(audio_data, sample_rate):
+        """Return ``(audio, rate)`` at no more than UPLOAD_SAMPLE_RATE.
+
+        Audio already at or below the upload rate is returned unchanged. If
+        resampling fails the original audio is uploaded at its own rate, so a
+        size optimization can never cost the user their transcript.
+        """
+        if sample_rate <= UPLOAD_SAMPLE_RATE:
+            return audio_data, sample_rate
+        try:
+            return resample_audio(audio_data, sample_rate, UPLOAD_SAMPLE_RATE), UPLOAD_SAMPLE_RATE
+        except Exception as exc:
+            log(f'WARNING: [REST] Uploading {sample_rate}Hz audio; downsampling failed: {exc}')
+            return audio_data, sample_rate
+
     def transcribe(self, audio_data: np.ndarray, sample_rate: int = 16000, language_override: Optional[str] = None) -> str:
         """
         Transcribe audio using remote REST API endpoint
@@ -317,9 +342,12 @@ class RestApiBackend(TranscriptionBackend):
             log(log_msg)
 
             # Convert audio to WAV format
-            wav_bytes = self._numpy_to_wav_bytes(audio_data, sample_rate)
             audio_duration = len(audio_data) / sample_rate
-            log(f'[REST] Audio: {audio_duration:.2f}s @ {sample_rate}Hz, {len(wav_bytes)} bytes')
+            capture_rate = sample_rate
+            audio_data, sample_rate = self._downsample_for_upload(audio_data, sample_rate)
+            wav_bytes = self._numpy_to_wav_bytes(audio_data, sample_rate)
+            rate_note = f' (from {capture_rate}Hz)' if sample_rate != capture_rate else ''
+            log(f'[REST] Audio: {audio_duration:.2f}s @ {sample_rate}Hz{rate_note}, {len(wav_bytes)} bytes')
 
             # Prepare the request
             files = {'file': ('audio.wav', wav_bytes, 'audio/wav')}

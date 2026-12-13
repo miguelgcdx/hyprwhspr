@@ -4,9 +4,12 @@ These tests are fully isolated: ``requests`` is imported only for its real
 exception classes and every HTTP call is replaced with a mock. Nothing here
 touches the network, the user's config, or the credential store.
 """
+import io
 import json
 import sys
+import types
 import unittest
+import wave
 from pathlib import Path
 from unittest import mock
 
@@ -694,6 +697,76 @@ class EndpointHelperTests(unittest.TestCase):
         fake._current_backend_name.return_value = "rest-api"
         self.assertEqual(WhisperManager.get_backend_info(fake),
                          "REST API (https://primary.test/v1, +2 fallbacks)")
+
+
+class RestApiUploadRateTests(unittest.TestCase):
+    """The REST upload is a real 16 kHz mono PCM16 WAV, whatever the mic rate."""
+
+    def setUp(self):
+        # The suite runs without soxr (see test_audio_resampler); interpolate instead.
+        def fake_resample(samples, source_rate, target_rate, quality="HQ"):
+            count = round(len(samples) * target_rate / source_rate)
+            old_x = np.linspace(0.0, 1.0, len(samples), endpoint=False)
+            return np.interp(np.linspace(0.0, 1.0, count, endpoint=False), old_x, samples)
+
+        soxr = mock.patch.dict(sys.modules, {"soxr": types.SimpleNamespace(resample=fake_resample)})
+        soxr.start()
+        self.addCleanup(soxr.stop)
+
+    def sent_wav(self, audio, sample_rate, provider=None):
+        backend = RestApiBackend(Manager(Config(rest_fallback_endpoint_urls=[], rest_api_provider=provider)))
+        backend._requests = requests
+        with mock.patch("backends.rest_api_backend.get_credential", return_value="key"):
+            with mock.patch.object(requests, "post", return_value=response()) as post:
+                self.assertEqual(backend.transcribe(audio, sample_rate=sample_rate), "hello")
+        files = post.call_args.kwargs["files"]
+        name, wav_bytes, mime = files.get("file") or files["audio"]
+        self.assertEqual((name, mime), ("audio.wav", "audio/wav"))
+        with wave.open(io.BytesIO(wav_bytes)) as wav:
+            return wav.getframerate(), wav.getnchannels(), wav.getsampwidth(), wav.getnframes(), len(wav_bytes)
+
+    def tone(self, seconds, rate):
+        t = np.arange(int(seconds * rate), dtype=np.float32) / rate
+        return (0.3 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+
+    def test_high_capture_rates_post_a_16k_mono_pcm16_wav(self):
+        for rate in (44100, 48000):
+            with self.subTest(rate=rate):
+                framerate, channels, width, frames, size = self.sent_wav(self.tone(2.0, rate), rate)
+                self.assertEqual((framerate, channels, width, frames), (16000, 1, 2, 32000))
+                # ~32 kB per second of audio plus the 44-byte header.
+                self.assertEqual(size, 32000 * 2 + 44)
+
+    def test_every_provider_request_format_gets_the_16k_upload(self):
+        for provider in ("elevenlabs", "openai", "assemblyai", None):
+            with self.subTest(provider=provider):
+                framerate, *_ = self.sent_wav(self.tone(0.5, 44100), 44100, provider=provider)
+                self.assertEqual(framerate, 16000)
+
+    def test_rates_at_or_below_16k_are_uploaded_unchanged(self):
+        for rate in (16000, 8000):
+            with self.subTest(rate=rate):
+                audio = self.tone(1.0, rate)
+                with mock.patch("backends.rest_api_backend.resample_audio") as resample:
+                    framerate, _, _, frames, _ = self.sent_wav(audio, rate)
+                resample.assert_not_called()
+                self.assertEqual((framerate, frames), (rate, len(audio)))
+
+    def test_downsampled_audio_keeps_its_content(self):
+        rate, audio = 44100, self.tone(1.0, 44100)
+        converted, upload_rate = RestApiBackend._downsample_for_upload(audio, rate)
+        self.assertEqual((upload_rate, converted.dtype, converted.shape), (16000, np.float32, (16000,)))
+        spectrum = np.abs(np.fft.rfft(converted))
+        self.assertAlmostEqual(np.argmax(spectrum) * 16000 / len(converted), 440, delta=2)
+
+    def test_resample_failure_uploads_the_original_rate(self):
+        audio = self.tone(0.5, 44100)
+        with mock.patch("backends.rest_api_backend.resample_audio", side_effect=RuntimeError("no soxr")), \
+                mock.patch("backends.rest_api_backend.log") as logger:
+            framerate, _, _, frames, _ = self.sent_wav(audio, 44100)
+        self.assertEqual((framerate, frames), (44100, len(audio)))
+        self.assertTrue(any("downsampling failed" in str(c.args[0]) for c in logger.call_args_list if c.args))
+
 
 if __name__ == "__main__":
     unittest.main()
