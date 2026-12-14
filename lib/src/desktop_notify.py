@@ -192,7 +192,8 @@ def notify(title: str, message: str, urgency: str = "normal",
 # shown for a confirmed paste; every other outcome names what happened.
 STATUS_DETAIL_TEXT = {
     'slow': 'Still transcribing…',
-    'retry': 'Audio saved — retry with hyprwhspr record retry',
+    'retry': 'Audio saved · Retry\nhyprwhspr record retry',
+    'save_failed': 'Request failed — audio could not be saved',
     'loading_recording': 'Model loading — keep speaking',
     'loading_captured': 'Model loading — audio captured',
     'clipboard': 'Text copied — paste to insert',

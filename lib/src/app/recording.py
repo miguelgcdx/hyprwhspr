@@ -2,10 +2,12 @@
 
 import itertools
 import json
+import os
 import threading
 import time
 
 from .batch import BatchMixin, keep_take
+from desktop_notify import STATUS_DETAIL_TEXT
 from paths import DEBUG_RECORDINGS_DIR
 from text_injector import InjectionOutcome, OUTCOME_DETAIL
 from processing_trace import build_processing_trace
@@ -915,13 +917,14 @@ class RecordingMixin(BatchMixin):
                     transcription = self.whisper_manager.transcribe_audio(
                         take.audio, sample_rate=take.rate, language_override=take.language,
                         recover_timeout=True, manual_retry=retry is not None)
-                except TimeoutError:
+                except (TimeoutError, ConnectionError) as exc:
+                    log(f'[BATCH] {exc}; manual recovery required')
                     if not retry:
                         try:
                             keep_take(take, self.config)
                         except Exception as exc:
                             log(f'[ERROR] Cannot preserve timed-out audio: {exc}')
-                            self._notify_user('hyprwhspr', 'Timed out — audio could not be saved',
+                            self._notify_user('hyprwhspr', STATUS_DETAIL_TEXT['save_failed'],
                                               urgency='critical', kind='action', slot='batch')
                             return
                     detail = 'retry'
@@ -996,6 +999,11 @@ class RecordingMixin(BatchMixin):
                     f"delivery={(ended - received)*1000:.0f}ms "
                     f"total={(ended - take.released)*1000:.0f}ms success={success}")
                 if retry and not success:
+                    # Leave this file available, but let other saved takes go first.
+                    try:
+                        os.utime(retry, follow_symlinks=False)
+                    except OSError as exc:
+                        log(f'[WARN] Could not reorder failed retry: {exc}')
                     detail = 'retry'
             if not take:
                 self._notify_capture("", final=True)

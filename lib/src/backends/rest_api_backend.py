@@ -327,7 +327,7 @@ class RestApiBackend(TranscriptionBackend):
             self._pooled.close()
         self._pooled = connection
 
-    def _post(self, connection, url, request):
+    def _post(self, connection, url, request, *, retry_stale=True):
         """POST once, retrying once on a fresh connection if a pooled one was stale.
 
         A server may close an idle keep-alive connection just as it is reused;
@@ -344,7 +344,7 @@ class RestApiBackend(TranscriptionBackend):
             # ConnectionError. This POST reached the server, even on a warm pool.
             if exc.args and isinstance(exc.args[0], requests.packages.urllib3.exceptions.ReadTimeoutError):
                 raise requests.exceptions.ReadTimeout(str(exc)) from exc
-            if not connection.warm:
+            if not retry_stale or not connection.warm:
                 raise
             log(f'WARNING: [REST] Pooled connection failed ({_safe_error(exc)}); '
                 'retrying once on a fresh connection')
@@ -374,7 +374,7 @@ class RestApiBackend(TranscriptionBackend):
                          name=f'rest-{label}', daemon=True).start()
         return attempt
 
-    def _send(self, url, request, hedge):
+    def _send(self, url, request, hedge, *, retry_stale=True):
         """POST ``request`` to ``url``; return the response or raise like requests.post.
 
         ``hedge['delay']`` is the seconds to wait before sending one duplicate
@@ -388,7 +388,7 @@ class RestApiBackend(TranscriptionBackend):
         if delay is None or (isinstance(timeout, (int, float)) and delay >= timeout):
             connection = self._checkout()
             try:
-                return self._post(connection, url, request)
+                return self._post(connection, url, request, retry_stale=retry_stale)
             finally:
                 self._checkin(connection)
 
@@ -638,11 +638,14 @@ class RestApiBackend(TranscriptionBackend):
                         with self._new_session() as session:
                             response = session.post(request_url, **request)
                     else:
-                        response = self._send(request_url, request, hedge)
+                        response = self._send(request_url, request, hedge,
+                                              retry_stale=not recover_timeout)
                     response_time = time.time() - start_time
                     log(f'[REST] Response received in {response_time:.2f}s (status: {response.status_code})')
                 except requests.exceptions.ConnectionError as exc:
-                    if recover_timeout and isinstance(exc, requests.exceptions.Timeout):
+                    # A disconnect may follow a complete upload. A new POST
+                    # could charge twice even when the first socket was pooled.
+                    if recover_timeout and not isinstance(exc, requests.exceptions.ConnectTimeout):
                         raise
                     if not has_fallback:
                         raise
@@ -702,6 +705,8 @@ class RestApiBackend(TranscriptionBackend):
             log(f'ERROR: REST API request timed out after {timeout}s at {redact_url(request_url) or "<unknown>"}')
             return ''
         except requests.exceptions.ConnectionError as exc:
+            if recover_timeout:
+                raise ConnectionError("REST connection lost") from exc
             log(f'ERROR: Failed to connect to REST API at {redact_url(request_url) or "<unknown>"}: '
                 f'{_safe_error(exc)}')
             return ''

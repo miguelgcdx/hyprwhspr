@@ -34,6 +34,7 @@ class BatchRecoveryTests(unittest.TestCase):
         self.requests = []
         self.release = threading.Event()
         self.entered = threading.Event()
+        self.disconnect = False
         self.send_headers_first = False
         self.status = 200
         fixture = self
@@ -43,6 +44,9 @@ class BatchRecoveryTests(unittest.TestCase):
                 fixture.requests.append(self.rfile.read(int(self.headers['Content-Length'])))
                 number = len(fixture.requests)
                 fixture.entered.set()
+                if fixture.disconnect:
+                    self.close_connection = True
+                    return
                 try:
                     if not fixture.send_headers_first:
                         fixture.release.wait(5)
@@ -145,6 +149,34 @@ class BatchRecoveryTests(unittest.TestCase):
         self.assertEqual([c.args[0] for c in app.text_injector._inject_via_clipboard_and_hotkey.call_args_list],
                          ['take 1', 'take 2'])
 
+    def test_failed_retry_does_not_block_other_saved_takes(self):
+        self.config.settings['rest_timeout'] = .2
+        for count in (1, 2):
+            self.send('start\nstop\n')
+            self.wait(lambda: len(self.requests) == count and not self.app.is_processing)
+        folder = self.root / 'timed-out'
+        first, second = sorted(folder.glob('*.npz'))
+        self.status = 500
+        self.release.set()
+        self.retry()
+        self.wait(lambda: not self.app.is_processing)
+        self.status = 200
+        self.retry()
+        self.wait(lambda: not self.app.is_processing)
+        self.assertTrue(first.exists())
+        self.assertFalse(second.exists())
+        self.assertEqual(len(self.requests), 4)
+
+    def test_blocked_application_never_receives_queued_paste(self):
+        with mock.patch.dict(os.environ, HYPRLAND_INSTANCE_SIGNATURE='fixture'):
+            injector = self.app.text_injector
+            injector._get_application_rule = mock.Mock(return_value=('app', {'auto_paste': False}))
+            self.release.set()
+            self.send('start\nstop\n')
+            self.wait(lambda: self.entered.is_set() and not self.app.is_processing)
+            injector._inject_via_clipboard_and_hotkey.assert_not_called()
+            injector._copy_text_to_clipboard.assert_not_called()
+
     def test_focus_change_copies_instead_of_pasting(self):
         with mock.patch.dict(os.environ, HYPRLAND_INSTANCE_SIGNATURE='fixture'):
             self.send('start\nstop\n')
@@ -154,6 +186,37 @@ class BatchRecoveryTests(unittest.TestCase):
             self.wait(lambda: not self.app.is_processing)
             self.app.text_injector._inject_via_clipboard_and_hotkey.assert_not_called()
             self.app.text_injector._copy_text_to_clipboard.assert_called_once_with('take 1')
+
+    def test_retry_rejects_incompatible_mode_backend_or_directory(self):
+        for mode in ('long_form', 'continuous'):
+            self.config.settings['recording_mode'] = mode
+            self.assertFalse(self.app._retry_batch()[0])
+        self.config.settings['recording_mode'] = 'push_to_talk'
+        self.config.settings['transcription_backend'] = 'realtime-ws'
+        self.assertIn('original REST', self.app._retry_batch()[1])
+        self.config.settings['transcription_backend'] = 'rest-api'
+        (self.root / 'timed-out').symlink_to(self.root)
+        self.assertIn('Unsafe', self.app._retry_batch()[1])
+        self.assertEqual(self.requests, [])
+
+    def test_save_failure_reports_error_without_offering_retry(self):
+        self.config.settings['rest_timeout'] = .2
+        self.app._notify_user = mock.Mock()
+        (self.root / 'timed-out').touch()
+        self.send('start\nstop\n')
+        self.wait(lambda: self.entered.is_set() and not self.app.is_processing)
+        self.assertIn('could not be saved', self.app._notify_user.call_args.args[1])
+        self.assertNotIn(mock.call('retry'), self.app._mic_osd_runner.set_detail.call_args_list)
+
+    def test_disconnect_after_upload_does_not_repeat_a_paid_request(self):
+        self.release.set()
+        self.send('start\nstop\n')
+        self.wait(lambda: len(self.requests) == 1 and not self.app.is_processing)
+        self.disconnect = True
+        self.send('start\nstop\n')
+        self.wait(lambda: len(self.requests) >= 2 and not self.app.is_processing)
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(len(list((self.root / 'timed-out').glob('*.npz'))), 1)
 
     def test_warm_response_body_timeout_does_not_replay_or_switch_destination(self):
         self.release.set()

@@ -136,14 +136,18 @@ class BatchMixin:
             if normalize_backend(self.config.get_setting('transcription_backend')) != 'rest-api':
                 return False, 'Switch back to the original REST backend to retry'
             folder = DATA_DIR / 'timed-out'
-            if folder.is_symlink():
+            if folder.is_symlink() or (folder.exists() and folder.stat().st_uid != os.getuid()):
                 return False, 'Unsafe recording directory'
-            path = min(folder.glob('*.npz'), default=None)
-            if path is None:
+            paths = sorted(folder.glob('*.npz'), key=lambda path: path.lstat().st_mtime_ns)
+            if not paths:
                 return False, 'No timed-out recordings'
-            try:
-                take = read_take(path, self.config, getattr(self, '_osd_generation', 0) + 1)
-            except Exception:
+            for path in paths:
+                try:
+                    take = read_take(path, self.config, getattr(self, '_osd_generation', 0) + 1)
+                    break
+                except (OSError, ValueError, KeyError, EOFError):
+                    continue
+            else:
                 return False, 'Cannot read saved audio or REST destination changed'
             self._show_mic_osd()
             self._set_visualizer_state('processing')
@@ -155,11 +159,14 @@ class BatchMixin:
         return True, 'Retry started — the result will be copied to the clipboard'
 
     def _slow_batch(self, generation, finished):
+        alerted = False
         while True:
             with self._cancel_pending_hide_lock:
                 if (finished.is_set() or self.is_recording or self._playback_shutdown
                         or generation != getattr(self, '_osd_generation', 0)):
                     return
-                self._set_status_detail('slow')
-            if finished.wait(9):
+                if not self._set_status_detail('slow') and not alerted:
+                    self._alert_result('slow')
+                    alerted = True
+            if finished.wait(self._SLOW_SECONDS):
                 return

@@ -74,6 +74,13 @@ class RecordingControlServerTests(unittest.TestCase):
         with mock.patch("recording_control_server.os.mkfifo", side_effect=PermissionError):
             self.assertFalse(self.server.prepare_fifo())
 
+    def test_failed_command_does_not_discard_next_command(self):
+        self.server._on_command = mock.Mock(side_effect=[RuntimeError('failed'), None])
+        event = self.server._stop_event = threading.Event()
+        self.server._dispatch_fifo('start\nstop\n', event)
+        self.assertEqual(self.server._on_command.call_args_list,
+                         [mock.call('start', None), mock.call('stop', None)])
+
     def test_fifo_dispatch_and_recreation(self):
         self.assertTrue(self.server.prepare_fifo())
         self.assertTrue(self.server.start())
@@ -272,6 +279,15 @@ class RecordingControlServerTests(unittest.TestCase):
 
         self.server.notify_capture("", final=True)
         self.assertFalse(self.server.has_capture_subscriber())
+
+    def test_disconnect_after_release_does_not_cancel_the_next_recording(self):
+        self.recording = True
+        self.assertTrue(self.server.start())
+        with self._connect() as client:
+            self.assertTrue(self._wait_for(self.server.claim_batch_capture))
+        self.assertTrue(self._wait_for(lambda: self.server._capture_subscriber is None))
+        self.server.notify_capture('original', final=True, batch=True)
+        self.assertEqual(self.commands, [])
 
     def test_disconnect_sends_cancel(self):
         def record_after_start(action, language):

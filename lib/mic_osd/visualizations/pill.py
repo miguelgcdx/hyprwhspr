@@ -6,6 +6,7 @@ import time
 import cairo
 import numpy as np
 
+from src.desktop_notify import STATUS_DETAIL_TEXT
 from .base import AutoGain, BaseVisualization, StateManager, VisualizerState
 
 
@@ -177,8 +178,7 @@ class PillVisualization(BaseVisualization):
         center_x = x + pill_w / 2.0
         center_y = y + pill_h / 2.0
         if self.detail in ('slow', 'retry'):
-            lines = (('Still transcribing…',) if self.detail == 'slow'
-                     else ('Audio saved · Retry', 'hyprwhspr record retry'))
+            lines = STATUS_DETAIL_TEXT[self.detail].splitlines()
             cr.save()
             cr.select_font_face('Sans')
             cr.set_source_rgba(1, 1, 1, 1)
