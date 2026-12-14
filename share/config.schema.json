@@ -404,6 +404,17 @@
       "default": 30,
       "description": "Request timeout in seconds for REST API calls"
     },
+    "rest_hedge_enabled": {
+      "type": "boolean",
+      "default": false,
+      "description": "When a REST request has no response after the hedge delay, send one duplicate on a fresh connection and use whichever succeeds first. At most one per take; the provider may bill both"
+    },
+    "rest_hedge_delay": {
+      "type": ["number", "null"],
+      "exclusiveMinimum": 0,
+      "default": null,
+      "description": "Seconds to wait before the hedged REST request. Null scales with audio length: max(2.5, 1.5 + 0.05 x audio seconds)"
+    },
     "rest_audio_format": {
       "type": "string",
       "default": "wav",

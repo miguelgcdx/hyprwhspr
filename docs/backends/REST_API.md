@@ -93,7 +93,9 @@ Connect to any backend, local or cloud, via your own custom configuration:
         "keywords": ["one", "two"]        // arrays are sent as repeated form fields
     },
     "rest_api_key": "your-api-key-here",  // equivalent to rest_headers: { authorization: Bearer your-api-key-here }
-    "rest_timeout": 30                    // optional, default: 30; per endpoint
+    "rest_timeout": 30,                   // optional, default: 30; per endpoint
+    "rest_hedge_enabled": false,          // optional, default: false
+    "rest_hedge_delay": null              // optional seconds; null scales with audio length
 }
 ```
 
@@ -102,3 +104,7 @@ Audio is sent as 16-bit WAV.
 `rest_fallback_endpoint_urls` are mirrors of the primary, tried in order. They get the same key, headers and body.
 Failover happens only when an endpoint can't be reached or answers 429 or 5xx.
 Behind a keyed `https://` primary, `http://` fallbacks are skipped.
+
+Requests reuse a keep-alive connection between takes. If a reused connection turns out to be closed, the request is retried once on a new connection.
+
+Hedging is off by default. With `rest_hedge_enabled` set to `true`, when a request has no response after the hedge delay, one duplicate is sent on a separate new connection and the first successful reply is used; the other is discarded. This cuts the multi-second stalls of a lossy network. The default delay is `max(2.5, 1.5 + 0.05 × audio seconds)` (2.5 s for short takes, 4.6 s for a minute). A take sends at most one duplicate, but the provider bills both requests.

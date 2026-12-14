@@ -1,6 +1,7 @@
 import ast
 import builtins
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -77,6 +78,42 @@ class MicOSDMainFallbackTests(unittest.TestCase):
 
         self.assertTrue(uses_runtime)
         self.assertEqual(assigned_from_runtime, expected)
+
+    def test_live_pill_renders_corrected_snapshots_and_leaves_ipc_raw(self):
+        with mock.patch.dict(sys.modules, self._stub_gtk_modules()):
+            import mic_osd.main as main_module
+
+        with tempfile.TemporaryDirectory() as directory:
+            preview_file = Path(directory) / "preview"
+            dictionary_file = Path(directory) / "dictionary.json"
+            dictionary_file.write_text('[{"heard":"marchi","spelling":"Omarchy"}]', encoding="utf-8")
+            with (
+                mock.patch.dict("os.environ", {"HYPRWHSPR_PREVIEW_DICTIONARY": str(dictionary_file)}),
+                mock.patch.object(main_module, "VISUALIZATIONS", {
+                    "waveform": lambda: types.SimpleNamespace(preview_mode="pill"),
+                }),
+                mock.patch.object(main_module, "TRANSCRIPT_PREVIEW_FILE", preview_file),
+                mock.patch.object(main_module, "VISUALIZER_STATE_FILE", Path(directory) / "state"),
+                mock.patch.object(main_module, "GLib", mock.Mock()),
+            ):
+                osd = main_module.MicOSD()
+                osd.window = mock.Mock()
+                osd.audio_monitor = mock.Mock()
+                osd._show()
+                dictionary_file.unlink()
+
+                preview_file.write_text("marchi", encoding="utf-8")
+                osd._poll_state_file()
+                osd._poll_state_file()
+                self.assertEqual(preview_file.read_text(encoding="utf-8"), "marchi")
+                osd.window.set_preview_text.assert_called_once_with("Omarchy")
+                preview_file.write_text("marching", encoding="utf-8")
+                osd._poll_state_file()
+                preview_file.unlink()
+                osd._poll_state_file()
+                self.assertEqual(osd.window.set_preview_text.call_args_list, [
+                    mock.call("Omarchy"), mock.call("marching"), mock.call(""),
+                ])
 
     def test_hide_clears_preview_file_before_visibility_return(self):
         tree = ast.parse((ROOT / "lib" / "mic_osd" / "main.py").read_text(encoding="utf-8"))
