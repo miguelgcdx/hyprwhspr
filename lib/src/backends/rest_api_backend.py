@@ -354,9 +354,9 @@ class RestApiBackend(TranscriptionBackend):
         connection.warm = True
         return response
 
-    def _run_attempt(self, attempt, url, request, results):
+    def _run_attempt(self, attempt, url, request, results, retry_stale):
         try:
-            attempt.response = self._post(attempt.connection, url, request)
+            attempt.response = self._post(attempt.connection, url, request, retry_stale=retry_stale)
         except Exception as exc:
             attempt.error = exc
         with attempt.lock:
@@ -368,9 +368,9 @@ class RestApiBackend(TranscriptionBackend):
         else:
             results.put(attempt)
 
-    def _start_attempt(self, label, connection, url, request, results):
+    def _start_attempt(self, label, connection, url, request, results, retry_stale):
         attempt = _Attempt(label, connection)
-        threading.Thread(target=self._run_attempt, args=(attempt, url, request, results),
+        threading.Thread(target=self._run_attempt, args=(attempt, url, request, results, retry_stale),
                          name=f'rest-{label}', daemon=True).start()
         return attempt
 
@@ -393,7 +393,7 @@ class RestApiBackend(TranscriptionBackend):
                 self._checkin(connection)
 
         results = queue.Queue()
-        primary = self._start_attempt('primary', self._checkout(), url, request, results)
+        primary = self._start_attempt('primary', self._checkout(), url, request, results, retry_stale)
         try:
             first = results.get(timeout=delay)
         except queue.Empty:
@@ -412,7 +412,7 @@ class RestApiBackend(TranscriptionBackend):
             hedge_request['timeout'] = max(1.0, timeout - elapsed)
         log(f'[REST] Hedged request sent after {elapsed:.2f}s (no response yet)')
         duplicate = self._start_attempt('hedge', _Connection(self._new_session()), url,
-                                        hedge_request, results)
+                                        hedge_request, results, retry_stale)
 
         finished = []
         winner = None

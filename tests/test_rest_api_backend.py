@@ -893,6 +893,19 @@ class RestApiConnectionTests(unittest.TestCase):
         self.assertEqual(len(transport.calls), 1)
         self.assertNotIn("Hedged", logs)
 
+    def test_hedged_recoverable_take_never_reposts_a_dropped_warm_connection(self):
+        # The body may have reached the server before the reset: a fresh POST
+        # would bill the same audio twice.
+        transport = FakeTransport(response(), requests.ConnectionError("reset"), response())
+        backend = self.backend(transport, rest_hedge_enabled=True, rest_hedge_delay=5)
+        self.transcribe(backend)  # warm the pool
+        with mock.patch("backends.rest_api_backend.log") as logger, self.assertRaises(ConnectionError):
+            backend.transcribe(np.zeros(160, dtype=np.float32), recover_timeout=True)
+        logs = "\n".join(str(call.args[0]) for call in logger.call_args_list)
+        self.assertEqual(len(transport.calls), 2)
+        self.assertEqual(transport.calls[1][4], "rest-primary")  # went through the hedged path
+        self.assertNotIn("retrying once", logs)
+
     def test_fast_failure_before_delay_keeps_old_error(self):
         transport = FakeTransport(response(503))
         text, logs = self.transcribe(self.backend(transport, rest_hedge_enabled=True, rest_hedge_delay=5))
