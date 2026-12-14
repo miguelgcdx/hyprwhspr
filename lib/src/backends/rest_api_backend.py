@@ -85,7 +85,9 @@ _TRANSPORT_PHASES = {
     ('urllib3.util.connection', 'create_connection'): 'connect',
     ('ssl', 'do_handshake'): 'tls',
     ('http.client', 'send'): 'send-request',
-    ('http.client', 'getresponse'): 'wait-response-headers',
+    # urllib3 can suppress a send-side EPIPE/ECONNRESET and then try to
+    # read a reply. A header-read error alone cannot confirm a full upload.
+    ('http.client', 'getresponse'): 'send-or-wait-response-headers',
     ('requests.models', 'generate'): 'read-response-body',
 }
 

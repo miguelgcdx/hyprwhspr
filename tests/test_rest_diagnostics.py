@@ -1,4 +1,5 @@
 """Exercise the failure log at the real HTTP boundary using only loopback."""
+import errno
 import socket
 import sys
 import threading
@@ -61,12 +62,24 @@ class TransportLogTests(unittest.TestCase):
 
         def fail_on_body(sock, data, *args):
             if data == b'private-audio':
-                raise ConnectionResetError('private-message')
+                raise TimeoutError(errno.ETIMEDOUT, 'private-message')
             return sendall(sock, data, *args)
 
         with HTTPServer(('127.0.0.1', 0), FailureHandler) as server:
             with patch.object(socket.socket, 'sendall', fail_on_body):
                 self.check_failure(server.server_port, '', 'send-request')
+
+    def test_suppressed_send_error_cannot_confirm_a_complete_upload(self):
+        sendall = socket.socket.sendall
+        for code in (errno.EPIPE, errno.ECONNRESET):
+            with self.subTest(code=code), HTTPServer(('127.0.0.1', 0), FailureHandler) as server:
+                def fail_on_body(sock, data, *args):
+                    if data == b'private-audio':
+                        raise OSError(code, 'private-message')
+                    return sendall(sock, data, *args)
+
+                with patch.object(socket.socket, 'sendall', fail_on_body):
+                    self.check_failure(server.server_port, '', 'send-or-wait-response-headers')
 
     def test_connection_refused(self):
         with socket.socket() as reserved:
@@ -75,7 +88,7 @@ class TransportLogTests(unittest.TestCase):
 
     def test_disconnect_before_headers_and_during_body(self):
         with HTTPServer(('127.0.0.1', 0), FailureHandler) as server:
-            for path, phase in [('drop', 'wait-response-headers'), ('partial', 'read-response-body')]:
+            for path, phase in [('drop', 'send-or-wait-response-headers'), ('partial', 'read-response-body')]:
                 with self.subTest(path=path):
                     worker = threading.Thread(target=server.handle_request, daemon=True)
                     worker.start()
