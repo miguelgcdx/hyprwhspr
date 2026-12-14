@@ -4,6 +4,8 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Lets a commit pass the required checks before main is fast-forwarded to it.
+  workflow_dispatch:
 
 permissions:
   contents: read
