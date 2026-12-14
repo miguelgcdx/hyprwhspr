@@ -921,7 +921,11 @@ class RecordingMixin(BatchMixin):
                     log(f'[BATCH] {exc}; manual recovery required')
                     if not retry:
                         try:
-                            keep_take(take, self.config)
+                            with self._recording_lock:
+                                if self._batch_inflight is not take:
+                                    return
+                                keep_take(take, self.config)
+                                self._batch_inflight = None
                         except Exception as exc:
                             log(f'[ERROR] Cannot preserve timed-out audio: {exc}')
                             self._notify_user('hyprwhspr', STATUS_DETAIL_TEXT['save_failed'],
@@ -932,15 +936,16 @@ class RecordingMixin(BatchMixin):
                 finally:
                     timer.cancel()
                     received = time.monotonic()
+                with self._recording_lock:
+                    if self._playback_shutdown:
+                        return
+                    self._batch_inflight = None
             else:
                 transcription = self.whisper_manager.transcribe_audio(
                     audio_data,
                     sample_rate=self.audio_capture.sample_rate,
                     language_override=self._current_language_override,
                 )
-
-            if take and self._playback_shutdown:
-                return
 
             # Words already typed live: type the rest, no hallucination re-check
             live_outcome = None if take else self._finish_live_typing(transcription)

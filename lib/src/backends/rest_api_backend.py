@@ -645,7 +645,10 @@ class RestApiBackend(TranscriptionBackend):
                 except requests.exceptions.ConnectionError as exc:
                     # A disconnect may follow a complete upload. A new POST
                     # could charge twice even when the first socket was pooled.
-                    if recover_timeout and not isinstance(exc, requests.exceptions.ConnectTimeout):
+                    before_upload = isinstance(exc, requests.exceptions.ConnectTimeout) or (
+                        exc.args and isinstance(exc.args[0], requests.packages.urllib3.exceptions.MaxRetryError)
+                        and isinstance(exc.args[0].reason, requests.packages.urllib3.exceptions.NewConnectionError))
+                    if recover_timeout and not before_upload:
                         raise
                     if not has_fallback:
                         raise

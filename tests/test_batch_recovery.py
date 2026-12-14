@@ -3,6 +3,7 @@
 import http.server
 import json
 import os
+import socket
 from pathlib import Path
 import tempfile
 import threading
@@ -149,6 +150,30 @@ class BatchRecoveryTests(unittest.TestCase):
         self.assertEqual([c.args[0] for c in app.text_injector._inject_via_clipboard_and_hotkey.call_args_list],
                          ['take 1', 'take 2'])
 
+    def test_shutdown_preserves_inflight_and_queued_takes_once(self):
+        self.send('start:es\nstop\n')
+        self.assertTrue(self.entered.wait(3))
+        self.send('start:fr\nstop\n')
+        self.wait(lambda: len(self.app._batch_queue) == 1)
+        self.app._playback_shutdown = True
+        self.app._preserve_pending_batches()
+        self.release.set()
+        self.wait(lambda: not self.app.is_processing)
+        self.app._preserve_pending_batches()
+        paths = sorted((self.root / 'timed-out').glob('*.npz'))
+        self.assertEqual(len(paths), 2)
+        for path, language in zip(paths, ('es', 'fr')):
+            with np.load(path, allow_pickle=False) as data:
+                self.assertEqual(data['language'].item(), language)
+        self.assertEqual(len(self.requests), 1)
+        self.app.text_injector._inject_via_clipboard_and_hotkey.assert_not_called()
+
+    def test_busy_non_batch_processor_preserves_the_new_take(self):
+        self.app.is_processing = True
+        self.send('start\nstop\n')
+        self.wait(lambda: list((self.root / 'timed-out').glob('*.npz')))
+        self.assertEqual(self.requests, [])
+
     def test_failed_retry_does_not_block_other_saved_takes(self):
         self.config.settings['rest_timeout'] = .2
         for count in (1, 2):
@@ -156,6 +181,9 @@ class BatchRecoveryTests(unittest.TestCase):
             self.wait(lambda: len(self.requests) == count and not self.app.is_processing)
         folder = self.root / 'timed-out'
         first, second = sorted(folder.glob('*.npz'))
+        corrupt = folder / 'broken.npz'
+        corrupt.write_bytes(b'PK\x03\x04')
+        os.utime(corrupt, (1, 1))
         self.status = 500
         self.release.set()
         self.retry()
@@ -207,6 +235,17 @@ class BatchRecoveryTests(unittest.TestCase):
         self.wait(lambda: self.entered.is_set() and not self.app.is_processing)
         self.assertIn('could not be saved', self.app._notify_user.call_args.args[1])
         self.assertNotIn(mock.call('retry'), self.app._mic_osd_runner.set_detail.call_args_list)
+
+    def test_refused_connection_falls_back_before_upload(self):
+        self.release.set()
+        with socket.socket() as unused:
+            unused.bind(('127.0.0.1', 0))
+            self.config.settings['rest_fallback_endpoint_urls'] = [self.config.settings['rest_endpoint_url']]
+            self.config.settings['rest_endpoint_url'] = f'http://127.0.0.1:{unused.getsockname()[1]}/'
+            self.send('start\nstop\n')
+            self.wait(lambda: self.entered.is_set() and not self.app.is_processing)
+        self.assertEqual(len(self.requests), 1)
+        self.app.text_injector._inject_via_clipboard_and_hotkey.assert_called_once()
 
     def test_disconnect_after_upload_does_not_repeat_a_paid_request(self):
         self.release.set()
@@ -276,6 +315,8 @@ class BatchRecoveryTests(unittest.TestCase):
             self.retry()
         self.assertEqual(len(self.requests), 4)
         self.assertEqual(copy.call_args_list, [mock.call('take 3'), mock.call('take 4')])
+        self.assertTrue(self.app.text_injector.recover_last('copy_last')[0])
+        copy.assert_called_with('take 4')
         for request in self.requests:
             self.assertIn(b'\r\nes\r\n', request)
             self.assertEqual(request.split(b'RIFF')[1].split(b'\r\n--')[0],

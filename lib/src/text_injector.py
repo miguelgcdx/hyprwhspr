@@ -1639,6 +1639,8 @@ except Exception:
         with self._delivery_lock:
             processed = self._preprocess_text(text, context=context)
             if processed and self._copy_text_to_clipboard(processed):
+                with self._last_text_lock:
+                    self._last_text = processed
                 return InjectionOutcome.CLIPBOARD
             return InjectionOutcome.FAILED
 

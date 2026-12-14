@@ -9,6 +9,7 @@ from pathlib import Path
 import tempfile
 import threading
 import time
+from zipfile import BadZipFile
 
 import numpy as np
 
@@ -81,11 +82,20 @@ class BatchMixin:
                     capture=self._recording_control_server.claim_batch_capture())
         try:
             with self._recording_lock:
-                self._enqueue_locked(take)
+                busy = self.is_processing and getattr(self, '_batch_queue', None) is None
+                if not busy and not self._playback_shutdown:
+                    self._enqueue_locked(take)
+                    return
+            # A non-batch processor owns the backend during a mode transition.
+            keep_take(take, self.config)
+            if not self._playback_shutdown:
+                self._show_result_and_hide(False, detail='retry', generation=take.generation)
         except Exception:
             if take.capture:
                 self._notify_capture("", final=True, context=take.context, batch=True)
             raise
+        if take.capture:
+            self._notify_capture("", final=True, context=take.context, batch=True)
 
     def _enqueue_locked(self, take):
         # Measure the wait from release, including time queued behind another POST.
@@ -111,13 +121,14 @@ class BatchMixin:
         while True:
             with self._recording_lock:
                 if self._playback_shutdown:
-                    for _, pending in self._batch_queue:
-                        pending.cancel()
-                    self._batch_queue.clear()
+                    self.is_processing = False
+                    return
                 if not self._batch_queue:
+                    self._batch_queue = None
                     self.is_processing = False
                     return
                 take, timer = self._batch_queue.popleft()
+                self._batch_inflight = take
             try:
                 self._process_audio(take.audio, take=take, timer=timer)
             except Exception as exc:
@@ -125,6 +136,28 @@ class BatchMixin:
                 self._show_result_and_hide(False, generation=take.generation)
             finally:
                 timer.cancel()
+                with self._recording_lock:
+                    if not self._playback_shutdown:
+                        self._batch_inflight = None
+
+    def _preserve_pending_batches(self):
+        """Take ownership of unfinished requests before daemon threads exit."""
+        with self._recording_lock:
+            pending = getattr(self, '_batch_queue', None) or deque()
+            self._batch_queue = None
+            active = getattr(self, '_batch_inflight', None)
+            self._batch_inflight = None
+        if active is not None:
+            pending.appendleft((active, None))
+        for take, timer in pending:
+            if timer is not None:
+                timer.cancel()
+            if take.retry is None:
+                try:
+                    keep_take(take, self.config)
+                    log('[BATCH] Saved interrupted dictation for manual retry')
+                except Exception as exc:
+                    log(f'[ERROR] Cannot preserve interrupted audio: {exc}')
 
     def _retry_batch(self):
         # The recovery socket acknowledges admission only. A terminal invoking
@@ -145,7 +178,7 @@ class BatchMixin:
                 try:
                     take = read_take(path, self.config, getattr(self, '_osd_generation', 0) + 1)
                     break
-                except (OSError, ValueError, KeyError, EOFError):
+                except (OSError, ValueError, KeyError, EOFError, BadZipFile):
                     continue
             else:
                 return False, 'Cannot read saved audio or REST destination changed'

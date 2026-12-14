@@ -97,6 +97,14 @@ class RestApiFailoverTests(unittest.TestCase):
                     self.assertEqual(self.transcribe(backend), "hello")
                 self.assertEqual(attempted_urls(post), [PRIMARY, FALLBACK])
 
+    def test_batch_connect_timeout_can_use_configured_fallback(self):
+        backend = self.backend()
+        with mock.patch.object(requests.Session, "post",
+                               side_effect=[requests.ConnectTimeout("slow"), response()]) as post:
+            text = backend.transcribe(np.zeros(160, dtype=np.float32), recover_timeout=True)
+        self.assertEqual(text, "hello")
+        self.assertEqual(attempted_urls(post), [PRIMARY, FALLBACK])
+
     def test_other_request_exception_is_not_retried(self):
         # A malformed URL / TLS config error is a RequestException but is not a
         # transient transport failure and must not be masked by a fallback.
