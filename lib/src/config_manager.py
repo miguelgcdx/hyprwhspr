@@ -150,7 +150,7 @@ def build_default_config():
         'rest_headers': {},                # Additional HTTP headers for remote transcription
         'rest_body': {},                   # Additional body fields for remote transcription
         'rest_timeout': 30,                # Request timeout in seconds
-        'rest_hedge_enabled': True,        # Send one duplicate request when the first is slow (billed twice)
+        'rest_hedge_enabled': False,       # Opt-in: send one duplicate request when the first is slow (billed twice)
         'rest_hedge_delay': None,          # Seconds before the duplicate; None scales with audio length
         'rest_audio_format': 'wav',        # Unused: REST uploads are always WAV
         # WebSocket realtime backend settings

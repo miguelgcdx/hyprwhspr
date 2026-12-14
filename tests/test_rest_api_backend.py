@@ -880,14 +880,14 @@ class RestApiConnectionTests(unittest.TestCase):
 
     def test_fast_response_sends_no_hedge(self):
         transport = FakeTransport(response())
-        text, logs = self.transcribe(self.backend(transport, rest_hedge_delay=0.05))
+        text, logs = self.transcribe(self.backend(transport, rest_hedge_enabled=True, rest_hedge_delay=0.05))
         self.assertEqual(text, "hello")
         self.assertEqual(len(transport.calls), 1)
         self.assertNotIn("Hedged", logs)
 
     def test_fast_failure_before_delay_keeps_old_error(self):
         transport = FakeTransport(response(503))
-        text, logs = self.transcribe(self.backend(transport, rest_hedge_delay=5))
+        text, logs = self.transcribe(self.backend(transport, rest_hedge_enabled=True, rest_hedge_delay=5))
         self.assertEqual(text, "")
         self.assertEqual(len(transport.calls), 1)
         self.assertIn("status 503", logs)
@@ -896,7 +896,7 @@ class RestApiConnectionTests(unittest.TestCase):
         release_primary = threading.Event()
         late = response(payload={"text": "primary"})
         transport = FakeTransport((release_primary, late), response(payload={"text": "hedged"}))
-        backend = self.backend(transport, rest_hedge_delay=0.2)
+        backend = self.backend(transport, rest_hedge_enabled=True, rest_hedge_delay=0.2)
         try:
             text, logs = self.transcribe(backend)
         finally:
@@ -923,7 +923,7 @@ class RestApiConnectionTests(unittest.TestCase):
         hedge_reply = response(payload={"text": "hedged"})
         transport = FakeTransport((release_primary, response(payload={"text": "primary"})),
                                   (release_hedge, hedge_reply))
-        backend = self.backend(transport, rest_hedge_delay=0.05)
+        backend = self.backend(transport, rest_hedge_enabled=True, rest_hedge_delay=0.05)
         threading.Timer(0.2, release_primary.set).start()
         try:
             text, logs = self.transcribe(backend)
@@ -939,7 +939,7 @@ class RestApiConnectionTests(unittest.TestCase):
         release_primary = threading.Event()
         rejected = response(503)
         transport = FakeTransport((release_primary, response(payload={"text": "primary"})), rejected)
-        backend = self.backend(transport, rest_hedge_delay=0.05)
+        backend = self.backend(transport, rest_hedge_enabled=True, rest_hedge_delay=0.05)
         # Primary answers only after the hedge's 503 has been reported.
         threading.Timer(0.3, release_primary.set).start()
         text, logs = self.transcribe(backend)
@@ -951,7 +951,7 @@ class RestApiConnectionTests(unittest.TestCase):
     def test_both_failing_keeps_primary_error(self):
         release_primary = threading.Event()
         transport = FakeTransport((release_primary, requests.ReadTimeout("slow")), response(503))
-        backend = self.backend(transport, rest_hedge_delay=0.05)
+        backend = self.backend(transport, rest_hedge_enabled=True, rest_hedge_delay=0.05)
         threading.Timer(0.3, release_primary.set).start()
         text, logs = self.transcribe(backend)
         self.assertEqual(text, "")
@@ -965,7 +965,7 @@ class RestApiConnectionTests(unittest.TestCase):
         transport = FakeTransport((gate_a, requests.ConnectionError("down")),
                                   (gate_b, requests.ConnectionError("down")),
                                   (release_fallback, response(payload={"text": "fallback"})))
-        backend = self.backend(transport, rest_hedge_delay=0.05, rest_fallback_endpoint_urls=[FALLBACK])
+        backend = self.backend(transport, rest_hedge_enabled=True, rest_hedge_delay=0.05, rest_fallback_endpoint_urls=[FALLBACK])
         threading.Timer(0.2, lambda: (gate_a.set(), gate_b.set())).start()
         threading.Timer(0.5, release_fallback.set).start()
         text, logs = self.transcribe(backend)
@@ -984,11 +984,22 @@ class RestApiConnectionTests(unittest.TestCase):
         self.assertEqual(transport.calls[0][4], threading.current_thread().name)
         self.assertNotIn("Hedge", logs)
 
+    def test_hedge_is_off_by_default(self):
+        release_primary = threading.Event()
+        threading.Timer(0.2, release_primary.set).start()
+        transport = FakeTransport((release_primary, response()))
+        backend = self.backend(transport, rest_hedge_delay=0.01)
+        text, logs = self.transcribe(backend)
+        self.assertEqual(text, "hello")
+        self.assertEqual(len(transport.calls), 1)
+        self.assertNotIn("Hedge", logs)
+        self.assertIsNone(backend._hedge_delay(62))
+
     def test_no_hedge_when_delay_reaches_timeout(self):
         release_primary = threading.Event()
         threading.Timer(0.2, release_primary.set).start()
         transport = FakeTransport((release_primary, response()))
-        backend = self.backend(transport, rest_timeout=1, rest_hedge_delay=1)
+        backend = self.backend(transport, rest_timeout=1, rest_hedge_enabled=True, rest_hedge_delay=1)
         self.assertEqual(self.transcribe(backend)[0], "hello")
         self.assertEqual(len(transport.calls), 1)
 
@@ -1002,8 +1013,8 @@ class RestApiConnectionTests(unittest.TestCase):
     def test_invalid_delay_override_falls_back_to_automatic(self):
         for value in (0, -1, "3", True):
             with self.subTest(value=value):
-                backend = self.backend(FakeTransport(), rest_hedge_delay=value)
+                backend = self.backend(FakeTransport(), rest_hedge_enabled=True, rest_hedge_delay=value)
                 with mock.patch("backends.rest_api_backend.log") as logger:
                     self.assertEqual(backend._hedge_delay(62), hedge_delay_for(62))
                 logger.assert_called_once()
-        self.assertEqual(self.backend(FakeTransport(), rest_hedge_delay=1)._hedge_delay(62), 1.0)
+        self.assertEqual(self.backend(FakeTransport(), rest_hedge_enabled=True, rest_hedge_delay=1)._hedge_delay(62), 1.0)

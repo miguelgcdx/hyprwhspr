@@ -436,8 +436,8 @@ class RestApiBackend(TranscriptionBackend):
         return winner.response
 
     def _hedge_delay(self, audio_seconds):
-        """Configured hedge delay for this take, or None when hedging is off."""
-        if self.config.get_setting('rest_hedge_enabled', True) is False:
+        """Configured hedge delay for this take, or None when hedging is off (the default)."""
+        if self.config.get_setting('rest_hedge_enabled', False) is not True:
             return None
         override = self.config.get_setting('rest_hedge_delay', None)
         if override is None:

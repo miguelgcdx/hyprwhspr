@@ -406,7 +406,7 @@
     },
     "rest_hedge_enabled": {
       "type": "boolean",
-      "default": true,
+      "default": false,
       "description": "When a REST request has no response after the hedge delay, send one duplicate on a fresh connection and use whichever succeeds first. At most one per take; the provider may bill both"
     },
     "rest_hedge_delay": {
