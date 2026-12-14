@@ -38,6 +38,17 @@ class PillVisualizationTests(unittest.TestCase):
     def _advance(self, visualization, seconds=0.05):
         visualization._last_update = time.monotonic() - seconds
 
+    def test_status_is_drawn_inside_the_compact_pill_without_live_preview(self):
+        pill = self.PillVisualization()
+        for detail, expected in [('slow', ['Still transcribing…']),
+                                 ('retry', ['Audio saved · Retry', 'hyprwhspr record retry'])]:
+            cr = mock.Mock()
+            cr.text_extents.return_value = types.SimpleNamespace(
+                width=110, height=12, x_bearing=0, y_bearing=-10)
+            pill.detail = detail
+            pill.draw(cr, 132, 48)
+            self.assertEqual(cr.show_text.call_args_list, [mock.call(line) for line in expected])
+
     def test_silence_stays_as_idle_dots(self):
         visualization = self.PillVisualization()
         self._advance(visualization)

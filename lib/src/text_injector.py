@@ -118,6 +118,13 @@ class _PostTranscriptionHookResult:
     text: str
 
 
+@dataclass(frozen=True)
+class BatchTarget:
+    address: Optional[str]
+    title: Optional[str]
+    blocked: bool
+
+
 class InjectionOutcome(Enum):
     INJECTED = "injected"    # pasted or typed into the focused app
     CONSUMED = "consumed"    # a post-transcription hook took the text
@@ -1619,14 +1626,30 @@ except Exception:
             if self._stream is session:
                 self._stream = None
 
-    def inject_text(self, text: str, *, context=None) -> InjectionOutcome:
+    def batch_target(self) -> Optional[BatchTarget]:
+        """Hyprland exposes a stable surface address and sometimes a tab title."""
+        if not os.environ.get('HYPRLAND_INSTANCE_SIGNATURE'):
+            return None
+        info = self._get_active_window_info() or {}
+        _, rule = self._get_application_rule(info)
+        blocked = isinstance(rule, dict) and rule.get('auto_paste') is False
+        return BatchTarget(info.get('address'), info.get('title'), blocked)
+
+    def copy_batch(self, text, context):
+        with self._delivery_lock:
+            processed = self._preprocess_text(text, context=context)
+            if processed and self._copy_text_to_clipboard(processed):
+                return InjectionOutcome.CLIPBOARD
+            return InjectionOutcome.FAILED
+
+    def inject_text(self, text: str, *, context=None, target=None) -> InjectionOutcome:
         """Prepare, retain and deliver one dictation at a time."""
         if self.stream_busy():
             return InjectionOutcome.FAILED
         with self._delivery_lock:
             if self.stream_busy():
                 return InjectionOutcome.FAILED
-            return self._prepare_and_inject_text(text, context=context)
+            return self._prepare_and_inject_text(text, context=context, target=target)
 
     def inject_stream_chunk(self, session: _StreamSession, text: str, final: bool = False) -> InjectionOutcome:
         """Deliver one chunk of a dictation typed while recording.
@@ -1856,7 +1879,7 @@ except Exception:
         finally:
             self._delivery_lock.release()
 
-    def _prepare_and_inject_text(self, text: str, *, context=None) -> InjectionOutcome:
+    def _prepare_and_inject_text(self, text: str, *, context=None, target=None) -> InjectionOutcome:
         """
         Inject text into the currently focused application
 
@@ -1897,6 +1920,16 @@ except Exception:
             # Set by the delivery when it ends short of a paste; _delivery_lock
             # (held by inject_text) keeps it this dictation's own.
             self._delivery_note = None
+            current = self.batch_target() if target else None
+            if target and (target.blocked or (current and current.blocked)):
+                return InjectionOutcome.SKIPPED
+            if target and (not target.address or current != target):
+                log("[INJECT] Focus changed or unavailable; skipping automatic paste")
+                with self._last_text_lock:
+                    self._last_text = processed_text
+                if self._copy_text_to_clipboard(processed_text):
+                    return InjectionOutcome.CLIPBOARD
+                return InjectionOutcome.FAILED
             injected = self._inject_via_clipboard_and_hotkey(processed_text, retain=True)
             if not injected:
                 return InjectionOutcome.FAILED

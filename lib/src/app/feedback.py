@@ -697,7 +697,7 @@ class FeedbackMixin:
 
     # Results the user has to act on. The bubble words them when there is
     # one, and holds them as long as an alert would; otherwise they are alerts.
-    _RESULT_ALERTS = ('clipboard', 'empty')
+    _RESULT_ALERTS = ('clipboard', 'empty', 'retry')
 
     def _alert_result(self, detail: str):
         from desktop_notify import STATUS_DETAIL_TEXT

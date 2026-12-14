@@ -191,6 +191,8 @@ def notify(title: str, message: str, urgency: str = "normal",
 # by the status bubble and the alerts that stand in for it. "Inserted" is only
 # shown for a confirmed paste; every other outcome names what happened.
 STATUS_DETAIL_TEXT = {
+    'slow': 'Still transcribing…',
+    'retry': 'Audio saved — retry with hyprwhspr record retry',
     'loading_recording': 'Model loading — keep speaking',
     'loading_captured': 'Model loading — audio captured',
     'clipboard': 'Text copied — paste to insert',

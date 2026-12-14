@@ -340,6 +340,10 @@ class RestApiBackend(TranscriptionBackend):
         except requests.exceptions.ConnectTimeout:
             raise
         except requests.exceptions.ConnectionError as exc:
+            # requests wraps a timeout reading the response *body* as a
+            # ConnectionError. This POST reached the server, even on a warm pool.
+            if exc.args and isinstance(exc.args[0], requests.packages.urllib3.exceptions.ReadTimeoutError):
+                raise requests.exceptions.ReadTimeout(str(exc)) from exc
             if not connection.warm:
                 raise
             log(f'WARNING: [REST] Pooled connection failed ({_safe_error(exc)}); '
@@ -463,7 +467,9 @@ class RestApiBackend(TranscriptionBackend):
             log(f'WARNING: [REST] Uploading {sample_rate}Hz audio; downsampling failed: {exc}')
             return audio_data, sample_rate
 
-    def transcribe(self, audio_data: np.ndarray, sample_rate: int = 16000, language_override: Optional[str] = None) -> str:
+    def transcribe(self, audio_data: np.ndarray, sample_rate: int = 16000,
+                         language_override: Optional[str] = None, *,
+                         recover_timeout=False, manual_retry=False) -> str:
         """
         Transcribe audio using remote REST API endpoint
 
@@ -621,14 +627,23 @@ class RestApiBackend(TranscriptionBackend):
             # timeouts) or refused it (HTTP 429/5xx). A read timeout means the
             # server may still be transcribing; retrying would bill it twice.
             for index, request_url in enumerate(endpoint_urls):
-                has_fallback = index + 1 < len(endpoint_urls)
+                has_fallback = not manual_retry and index + 1 < len(endpoint_urls)
                 try:
                     log(f'[REST] Sending request to {redact_url(request_url)}...')
                     start_time = time.time()
-                    response = self._send(request_url, request, hedge)
+                    if manual_retry:
+                        # One deliberate upload. No stale pool retry, hedge,
+                        # fallback, or redirect that could replay the body.
+                        request['allow_redirects'] = False
+                        with self._new_session() as session:
+                            response = session.post(request_url, **request)
+                    else:
+                        response = self._send(request_url, request, hedge)
                     response_time = time.time() - start_time
                     log(f'[REST] Response received in {response_time:.2f}s (status: {response.status_code})')
                 except requests.exceptions.ConnectionError as exc:
+                    if recover_timeout and isinstance(exc, requests.exceptions.Timeout):
+                        raise
                     if not has_fallback:
                         raise
                     log(f'WARNING: [REST] Could not reach {redact_url(request_url)} '
@@ -681,7 +696,9 @@ class RestApiBackend(TranscriptionBackend):
                 log(f'[REST] Transcription received ({len(transcription)} chars)')
                 return transcription.strip()
 
-        except requests.exceptions.Timeout:
+        except requests.exceptions.Timeout as exc:
+            if recover_timeout:
+                raise TimeoutError("REST transcription timed out") from exc
             log(f'ERROR: REST API request timed out after {timeout}s at {redact_url(request_url) or "<unknown>"}')
             return ''
         except requests.exceptions.ConnectionError as exc:

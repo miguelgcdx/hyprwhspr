@@ -170,7 +170,7 @@ def record_command(action: str, language: str = None):
 
 def record_recovery_command(action: str):
     """Request recovery once; never retry a potentially dispatched paste."""
-    if action not in ('copy-last', 'paste-last', 'clear-last'):
+    if action not in ('copy-last', 'paste-last', 'clear-last', 'retry'):
         log_error('Unknown recovery action')
         sys.exit(1)
     request_sent = False

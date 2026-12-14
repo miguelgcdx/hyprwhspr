@@ -10,6 +10,7 @@ Supports two modes:
 import sys
 import signal
 import os
+import time
 from pathlib import Path
 
 import gi
@@ -373,6 +374,10 @@ class MicOSD:
                     if hasattr(self.visualization, 'set_state'):
                         self.visualization.set_state('recording')
 
+            if hasattr(self.visualization, 'detail'):
+                detail = VISUALIZER_STATE_FILE.with_name('pill_detail')
+                self.visualization.detail = detail.read_text().strip() if detail.exists() else ''
+
             preview = ""
             if TRANSCRIPT_PREVIEW_FILE.exists():
                 preview = TRANSCRIPT_PREVIEW_FILE.read_text(encoding='utf-8').rstrip('\r\n')
@@ -403,6 +408,16 @@ class MicOSD:
             # File read error - assume not recording, allow hide
             pass
         
+        # The watchdog counts from mic start. It may fire just after release,
+        # before the first slow notice or even the next state poll. Accept a
+        # fresh processing transition or heartbeat, never a stale daemon file.
+        try:
+            if VISUALIZER_STATE_FILE.read_text().strip() == 'processing':
+                detail = VISUALIZER_STATE_FILE.with_name('pill_detail')
+                heartbeat = detail if detail.exists() else VISUALIZER_STATE_FILE
+                recording_active |= 0 <= time.time() - heartbeat.stat().st_mtime < 20
+        except OSError:
+            pass
         if recording_active:
             # Recording is still active - reset timeout instead of hiding
             print("[MIC-OSD] Recording active - resetting auto-hide timeout", flush=True)

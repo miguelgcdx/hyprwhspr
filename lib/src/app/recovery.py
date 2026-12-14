@@ -255,6 +255,8 @@ class RecoveryMixin:
         injector = getattr(self, 'text_injector', None)
         if injector is None:
             return False, 'Text delivery is still initializing'
+        if action == 'retry':
+            return self._retry_batch()
         return injector.recover_last(action)
 
     def _write_recovery_result(self, success, reason):

@@ -214,6 +214,7 @@ def main():
     )
     record_subparsers.add_parser('status', help='Show current recording status')
     record_subparsers.add_parser('copy-last', help='Copy the last dictation to the clipboard')
+    record_subparsers.add_parser('retry', help='Retry the oldest timed-out dictation and copy its text')
     record_subparsers.add_parser('paste-last', help='Paste the last dictation without auto-submit')
     record_subparsers.add_parser('clear-last', help='Forget the last dictation retained in memory')
     
@@ -417,7 +418,7 @@ def main():
             if not args.record_action:
                 record_parser.print_help()
                 sys.exit(1)
-            if args.record_action in ('copy-last', 'paste-last', 'clear-last'):
+            if args.record_action in ('copy-last', 'paste-last', 'clear-last', 'retry'):
                 record_recovery_command(args.record_action)
             elif args.record_action == 'capture':
                 record_capture_command(

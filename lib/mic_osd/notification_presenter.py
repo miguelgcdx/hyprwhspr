@@ -36,9 +36,9 @@ class NotificationPresenter:
     }
     _DETAIL_TEXT = STATUS_DETAIL_TEXT
     # Details that describe a wait; the rest are results and auto-dismiss.
-    _WAIT_DETAILS = {'loading_recording', 'loading_captured'}
+    _WAIT_DETAILS = {'loading_recording', 'loading_captured', 'slow'}
     # Results the user has to act on stay up as long as an alert would.
-    _ACTION_DETAILS = {'clipboard', 'empty'}
+    _ACTION_DETAILS = {'clipboard', 'empty', 'retry'}
     # States that represent a finished action and should auto-dismiss.
     _TRANSIENT_STATES = {'success', 'error'}
     # States that last until the next state replaces or closes them (timeout 0).

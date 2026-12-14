@@ -47,19 +47,19 @@ class RecordingControlServerTests(unittest.TestCase):
             time.sleep(0.01)
         return False
 
-    def test_parsing_preserves_language_and_selects_last_valid(self):
+    def test_parsing_preserves_language_and_preserves_wire_order(self):
         self.assertEqual(
             RecordingControlServer.parse_commands("start:pt-BR\ninvalid\nSTOP\n"),
-            ("stop", None),
+            [("start", "pt-BR"), ("stop", None)],
         )
         self.assertEqual(
             RecordingControlServer.parse_commands("stop\nSTART:pt-BR\n"),
-            ("start", "pt-BR"),
+            [("stop", None), ("start", "pt-BR")],
         )
-        self.assertIsNone(RecordingControlServer.parse_commands("\ninvalid\nstartling\n"))
+        self.assertEqual([], RecordingControlServer.parse_commands("\ninvalid\nstartling\n"))
         self.assertEqual(
             RecordingControlServer.parse_commands("start\nrelease\n"),
-            ("release", None),
+            [("start", None), ("release", None)],
         )
 
     def test_prepare_fifo_reuses_fifo_and_replaces_regular_file(self):
@@ -169,6 +169,17 @@ class RecordingControlServerTests(unittest.TestCase):
         self.assertEqual(first.recv(100), b"hello")
         self.assertEqual(first.recv(1), b"")
         first.close()
+
+    def test_capture_slot_belongs_only_to_the_released_batch(self):
+        self.recording = True
+        self.assertTrue(self.server.start())
+        with self._connect() as client:
+            self.assertTrue(self._wait_for(self.server.claim_batch_capture))
+            self.assertFalse(self.server.claim_batch_capture())
+            self.server.notify_capture("unrelated", final=True)
+            self.server.notify_capture("original", final=True, batch=True)
+            self.assertEqual(client.recv(1024), b"original")
+            self.assertFalse(self.server.has_capture_subscriber())
 
     def test_invalid_capture_request_is_closed(self):
         self.assertTrue(self.server.prepare_fifo())

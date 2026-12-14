@@ -5,6 +5,7 @@ import json
 import threading
 import time
 
+from .batch import BatchMixin, keep_take
 from paths import DEBUG_RECORDINGS_DIR
 from text_injector import InjectionOutcome, OUTCOME_DETAIL
 from processing_trace import build_processing_trace
@@ -20,7 +21,7 @@ except ImportError:
     np = None  # Will be checked when needed
 
 
-class RecordingMixin:
+class RecordingMixin(BatchMixin):
     """The recording lifecycle: start, stop, cancel, processing and injection."""
 
     def _set_longform_processing(self, processing):
@@ -161,6 +162,9 @@ class RecordingMixin:
                 self._start_owner = threading.get_ident()
                 session = object()
                 self._recording_session = session
+                self._rest_session = (session if backend == 'rest-api' and
+                                      self.config.get_setting('recording_mode', 'toggle') != 'continuous'
+                                      else None)
                 self._stall_notified = False  # an earlier stall's notice covers only its own restart
                 # Store language override for this recording session
                 self._current_language_override = language_override
@@ -758,6 +762,7 @@ class RecordingMixin:
 
     def _stop_recording(self, expected_session=None):
         """Stop voice recording and process audio"""
+        released = time.monotonic()
         with self._recording_lock:
             if (not self.is_recording
                     or (expected_session is not None and self._recording_session is not expected_session)):
@@ -839,9 +844,12 @@ class RecordingMixin:
             else:
                 # Valid audio data - process it
                 self.audio_manager.play_stop_sound()
-                self._process_audio(audio_data, silent_tail=silent_tail)
+                if session is not None and getattr(self, '_rest_session', None) is session:
+                    self._queue_batch(audio_data, released)
+                else:
+                    self._process_audio(audio_data, silent_tail=silent_tail)
                 
-            # Clear language override after transcription completes
+            # A queued take now owns its language and processing context.
             self._current_language_override = None
                 
         except Exception as e:
@@ -872,41 +880,67 @@ class RecordingMixin:
                 or resolve_processing_context(
                     self.config, getattr(self, '_current_language_override', None)))
 
-    def _process_audio(self, audio_data, silent_tail=False):
+    def _process_audio(self, audio_data, silent_tail=False, *, take=None, timer=None):
         """Process captured audio through Whisper.
 
         silent_tail: the words were already pasted and only silence followed,
         so an empty result is the expected outcome, not an error.
         """
-        with self._recording_lock:
-            dropped = self.is_processing
-            self.is_processing = True
-        if dropped:
+        if take is None:
+            with self._recording_lock:
+                dropped = self.is_processing
+                self.is_processing = True
+        if take is None and dropped:
             # The stop put "processing" up; nothing else would take it down
             log("[WARN] Still transcribing the previous recording - this one was dropped")
             self.audio_manager.play_error_sound()
             self._show_result_and_hide(False)
             return
 
-        context = self._get_processing_context()
-        language_override = self._current_language_override
-        generation = getattr(self, '_osd_generation', 0)
+        context = take.context if take else self._get_processing_context()
+        generation = take.generation if take else getattr(self, '_osd_generation', 0)
+        retry = take.retry if take else None
+        capture = take is None or take.capture
         success = False
         detail = None  # what happened, when it was not a plain paste or error
         try:
-            if not self._await_model_wake(announce=True):
+            if not take and not self._await_model_wake(announce=True):
                 self._keep_unsent_audio(audio_data)
                 self.audio_manager.play_error_sound()
                 return
             # Transcribe audio with language override if set
-            transcription = self.whisper_manager.transcribe_audio(
-                audio_data,
-                sample_rate=self.audio_capture.sample_rate,
-                language_override=language_override,
-            )
+            if take:
+                started = time.monotonic()
+                try:
+                    transcription = self.whisper_manager.transcribe_audio(
+                        take.audio, sample_rate=take.rate, language_override=take.language,
+                        recover_timeout=True, manual_retry=retry is not None)
+                except TimeoutError:
+                    if not retry:
+                        try:
+                            keep_take(take, self.config)
+                        except Exception as exc:
+                            log(f'[ERROR] Cannot preserve timed-out audio: {exc}')
+                            self._notify_user('hyprwhspr', 'Timed out — audio could not be saved',
+                                              urgency='critical', kind='action', slot='batch')
+                            return
+                    detail = 'retry'
+                    return
+                finally:
+                    timer.cancel()
+                    received = time.monotonic()
+            else:
+                transcription = self.whisper_manager.transcribe_audio(
+                    audio_data,
+                    sample_rate=self.audio_capture.sample_rate,
+                    language_override=self._current_language_override,
+                )
+
+            if take and self._playback_shutdown:
+                return
 
             # Words already typed live: type the rest, no hallucination re-check
-            live_outcome = self._finish_live_typing(transcription)
+            live_outcome = None if take else self._finish_live_typing(transcription)
             if live_outcome is not None:
                 success = live_outcome != InjectionOutcome.FAILED
                 detail = OUTCOME_DETAIL.get(live_outcome)
@@ -916,8 +950,12 @@ class RecordingMixin:
                 # Filter out Whisper hallucination markers - don't touch clipboard
                 if is_hallucination(text, self.config.get_hallucination_markers()):
                     log(f"[INFO] Whisper hallucination detected: {text!r} - ignoring")
-                    if self._recording_control_server.is_trace_capture():
-                        self._notify_capture(text, final=True, context=context)
+                    if capture and self._recording_control_server.is_trace_capture():
+                        if take:
+                            self._notify_capture(text, final=True, context=context, batch=True)
+                            capture = False
+                        else:
+                            self._notify_capture(text, final=True, context=context)
                     if not silent_tail:
                         self.audio_manager.play_error_sound()
                     success = silent_tail
@@ -925,7 +963,16 @@ class RecordingMixin:
                     return  # the finally below shows the result, once
 
                 # Inject text
-                outcome = self._inject_text(text, context=context)
+                if take and capture:
+                    self._notify_capture(text, final=True, context=context, batch=True)
+                    capture = False
+                    outcome = InjectionOutcome.CAPTURED
+                elif take:
+                    outcome = self._inject_text(text, context=context, take=take)
+                    if retry and outcome == InjectionOutcome.CLIPBOARD:
+                        retry.unlink()
+                else:
+                    outcome = self._inject_text(text, context=context)
                 success = outcome != InjectionOutcome.FAILED
                 detail = OUTCOME_DETAIL.get(outcome)
             else:
@@ -941,15 +988,30 @@ class RecordingMixin:
         except Exception as e:
             log(f"[ERROR] Error processing audio: {e}")
         finally:
-            self._notify_capture("", final=True)
+            if take:
+                ended = time.monotonic()
+                log(f"[BATCH] {'retry' if retry else 'release'} to completion: "
+                    f"wait={(started - take.released)*1000:.0f}ms "
+                    f"transcribe={(received - started)*1000:.0f}ms "
+                    f"delivery={(ended - received)*1000:.0f}ms "
+                    f"total={(ended - take.released)*1000:.0f}ms success={success}")
+                if retry and not success:
+                    detail = 'retry'
+            if not take:
+                self._notify_capture("", final=True)
+            elif capture:
+                self._notify_capture("", final=True, context=context, batch=True)
             with self._cancel_pending_hide_lock:
                 if getattr(self, '_osd_generation', 0) == generation:
                     self._clear_mic_osd_preview_text()
-            with self._recording_lock:
-                self.is_processing = False
+            if not take:
+                with self._recording_lock:
+                    self.is_processing = False
             # Show success/error state and hide OSD after delay. Processing
             # never outlives this: the state it set is replaced here.
-            if detail is None:
+            if take and self._playback_shutdown:
+                self._hide_mic_osd()
+            elif detail is None:
                 self._show_result_and_hide(success, generation=generation)
             else:
                 self._show_result_and_hide(success, detail=detail, generation=generation)
@@ -960,7 +1022,7 @@ class RecordingMixin:
             "hyprwhspr", "Text not delivered — run: hyprwhspr record paste-last or hyprwhspr record copy-last",
             urgency="critical", kind="action", slot="delivery", retained=True)
 
-    def _notify_capture(self, text="", final=True, *, context=None):
+    def _notify_capture(self, text="", final=True, *, context=None, batch=False):
         """Complete a capture request, encoding trace requests as one JSON document."""
         if self._recording_control_server.is_trace_capture():
             text = json.dumps(
@@ -968,23 +1030,28 @@ class RecordingMixin:
                 ensure_ascii=False,
                 separators=(',', ':'),
             ) + '\n'
-        self._recording_control_server.notify_capture(text, final=final)
+        options = {'batch': True} if batch else {}
+        self._recording_control_server.notify_capture(text, final=final, **options)
 
     def _release_blocked_capture(self):
         """Finish a capture request whose recording was refused before it began."""
         if self._recording_control_server.has_capture_subscriber():
             self._notify_capture("", final=True)
 
-    def _inject_text(self, text, *, context=None):
+    def _inject_text(self, text, *, context=None, take=None):
         """Inject transcribed text into active application"""
 
         # Capture mode: route text to client instead of injecting into active app
-        if self._recording_control_server.has_capture_subscriber():
+        if not take and self._recording_control_server.has_capture_subscriber():
             self._notify_capture(text, final=True, context=context)
             return InjectionOutcome.CAPTURED
 
         try:
-            outcome = self.text_injector.inject_text(text, context=context)
+            if take and take.retry:
+                outcome = self.text_injector.copy_batch(text, context)
+            else:
+                options = {'target': take.target} if take and take.target else {}
+                outcome = self.text_injector.inject_text(text, context=context, **options)
             if outcome == InjectionOutcome.FAILED:
                 log(f"[ERROR] Text injection failed ({len(text)} chars)")
                 notify = True
@@ -992,7 +1059,7 @@ class RecordingMixin:
                     with self._recording_lock:
                         notify = not self._continuous_delivery_failure_notified
                         self._continuous_delivery_failure_notified = True
-                if notify:
+                if notify and not (take and take.retry):
                     self._report_delivery_failed()
                 return InjectionOutcome.FAILED
 
@@ -1005,7 +1072,8 @@ class RecordingMixin:
             else:
                 log(f"[INJECT] Injection dispatched ({len(text)} chars)")
 
-            self._mark_delivery_healthy()
+            if not (take and take.retry):
+                self._mark_delivery_healthy()
             return outcome
         except Exception as e:
             log(f"[ERROR] Text injection failed: {e}")

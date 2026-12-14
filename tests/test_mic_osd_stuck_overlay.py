@@ -61,6 +61,7 @@ class MicOSDStuckOverlayTests(unittest.TestCase):
         self.main = importlib.util.module_from_spec(main_spec)
         with mock.patch.dict(sys.modules, stubs):
             main_spec.loader.exec_module(self.main)
+        self.main.VISUALIZER_STATE_FILE = runtime_dir / 'visualizer_state'
         self.main.RECORDING_STATUS_FILE = self.status
         self.main.MIC_OSD_LEVEL_FEED_FILE = self.feed
         self.main.TRANSCRIPT_PREVIEW_FILE = self.preview
@@ -114,6 +115,30 @@ class MicOSDStuckOverlayTests(unittest.TestCase):
                 self.assertFalse(app.visible)
                 app.window.set_visible.assert_called_once_with(False)
                 self.rearm.assert_not_called()
+
+    def test_pill_detail_survives_watchdog_only_while_daemon_refreshes_it(self):
+        from mic_osd import runner
+        app = self._show_recording()
+        app.visualization = mock.Mock()
+        self.status.write_text('false')
+        state = self.main.VISUALIZER_STATE_FILE
+        with mock.patch.object(runner, 'VISUALIZER_STATE_FILE', state):
+            presenter = runner.MicOSDRunner(style='pill', assessment=types.SimpleNamespace(backend='gtk'))
+            presenter.set_state('processing')
+            os.utime(state, (999, 999))
+            self._assert_recording_stays_visible(app)
+            self.rearm.reset_mock()
+            self.assertTrue(presenter.set_detail('slow'))
+            app._poll_state_file()
+            self.assertEqual(app.visualization.detail, 'slow')
+            detail = state.with_name('pill_detail')
+            os.utime(detail, (995, 995))
+            self._assert_recording_stays_visible(app)
+            os.utime(detail, (900, 900))
+            app._auto_hide_callback()
+            self.assertFalse(app.visible)
+            presenter.set_state('recording')
+            self.assertFalse(detail.exists())
 
     def test_theme_poll_runs_only_while_visible(self):
         app = self._show_recording()

@@ -1,0 +1,165 @@
+"""Ordered REST dictations. The recording lock owns admission and the queue."""
+
+from collections import deque
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import time
+
+import numpy as np
+
+from backend_utils import normalize_backend
+from paths import DATA_DIR
+from service_log import log
+from text_injector import BatchTarget
+from text_processing import ProcessingContext, resolve_processing_context
+
+
+@dataclass(frozen=True)
+class Take:
+    audio: np.ndarray
+    rate: int
+    language: str | None
+    context: ProcessingContext
+    generation: int
+    released: float
+    target: BatchTarget | None
+    retry: Path | None = None
+    capture: bool = False
+
+
+def _destination(config):
+    # Never store credentials, URL parameters or headers with the recording.
+    fields = [config.get_setting(key) for key in (
+        'rest_api_provider', 'rest_endpoint_url', 'rest_fallback_endpoint_urls')]
+    return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+
+
+def keep_take(take, config):
+    folder = DATA_DIR / 'timed-out'
+    folder.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if folder.is_symlink() or folder.stat().st_uid != os.getuid():
+        raise OSError('Unsafe recording directory')
+    folder.chmod(0o700)
+    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as output:
+        path = Path(output.name)
+        try:
+            np.savez(output, audio=take.audio, rate=take.rate, language=take.language or '',
+                     destination=_destination(config))
+            output.flush()
+            os.fsync(output.fileno())
+            path.rename(folder / f'{time.time_ns()}-{path.name}.npz')
+        finally:
+            path.unlink(missing_ok=True)
+
+
+def read_take(path, config, generation):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as source:
+        with np.load(source, allow_pickle=False) as data:
+            if data['destination'].item() != _destination(config):
+                raise ValueError('REST destination changed')
+            audio, rate, language = data['audio'], data['rate'].item(), data['language'].item()
+            if (audio.dtype != np.float32 or audio.ndim != 1 or not audio.size
+                    or not isinstance(rate, int) or rate <= 0 or not isinstance(language, str)):
+                raise ValueError('Invalid saved recording')
+            return Take(audio, rate, language or None, resolve_processing_context(config, language or None),
+                        generation, time.monotonic(), None, path)
+
+
+class BatchMixin:
+    _SLOW_SECONDS = 9
+
+    def _queue_batch(self, audio, released):
+        take = Take(audio, self.audio_capture.sample_rate,
+                    self._current_language_override or self.config.get_setting('language'),
+                    self._get_processing_context(), getattr(self, '_osd_generation', 0),
+                    released, self.text_injector.batch_target(),
+                    capture=self._recording_control_server.claim_batch_capture())
+        try:
+            with self._recording_lock:
+                self._enqueue_locked(take)
+        except Exception:
+            if take.capture:
+                self._notify_capture("", final=True, context=take.context, batch=True)
+            raise
+
+    def _enqueue_locked(self, take):
+        # Measure the wait from release, including time queued behind another POST.
+        delay = max(0, take.released + self._SLOW_SECONDS - time.monotonic())
+        generation = take.generation
+        timer = threading.Timer(delay, lambda: self._slow_batch(generation, timer.finished))
+        timer.daemon = True
+        timer.start()
+        if self.is_processing:
+            self._batch_queue.append((take, timer))
+            return
+        self._batch_queue = deque([(take, timer)])
+        self.is_processing = True
+        try:
+            threading.Thread(target=self._drain_batch, name='BatchDictation', daemon=True).start()
+        except Exception:
+            self.is_processing = False
+            timer.cancel()
+            self._batch_queue.clear()
+            raise
+
+    def _drain_batch(self):
+        while True:
+            with self._recording_lock:
+                if self._playback_shutdown:
+                    for _, pending in self._batch_queue:
+                        pending.cancel()
+                    self._batch_queue.clear()
+                if not self._batch_queue:
+                    self.is_processing = False
+                    return
+                take, timer = self._batch_queue.popleft()
+            try:
+                self._process_audio(take.audio, take=take, timer=timer)
+            except Exception as exc:
+                log(f'[ERROR] Batch delivery failed: {exc}')
+                self._show_result_and_hide(False, generation=take.generation)
+            finally:
+                timer.cancel()
+
+    def _retry_batch(self):
+        # The recovery socket acknowledges admission only. A terminal invoking
+        # this command is not a safe paste target, so the result is copy-only.
+        with self._recording_lock:
+            if (self._model_busy_locked() or self._playback_shutdown or self._backend_init_failed
+                    or self.config.get_setting('recording_mode') in ('long_form', 'continuous')):
+                return False, 'Busy — retry after the current dictation finishes'
+            if normalize_backend(self.config.get_setting('transcription_backend')) != 'rest-api':
+                return False, 'Switch back to the original REST backend to retry'
+            folder = DATA_DIR / 'timed-out'
+            if folder.is_symlink():
+                return False, 'Unsafe recording directory'
+            path = min(folder.glob('*.npz'), default=None)
+            if path is None:
+                return False, 'No timed-out recordings'
+            try:
+                take = read_take(path, self.config, getattr(self, '_osd_generation', 0) + 1)
+            except Exception:
+                return False, 'Cannot read saved audio or REST destination changed'
+            self._show_mic_osd()
+            self._set_visualizer_state('processing')
+            try:
+                self._enqueue_locked(take)
+            except Exception:
+                self._show_result_and_hide(False, detail='retry', generation=take.generation)
+                raise
+        return True, 'Retry started — the result will be copied to the clipboard'
+
+    def _slow_batch(self, generation, finished):
+        while True:
+            with self._cancel_pending_hide_lock:
+                if (finished.is_set() or self.is_recording or self._playback_shutdown
+                        or generation != getattr(self, '_osd_generation', 0)):
+                    return
+                self._set_status_detail('slow')
+            if finished.wait(9):
+                return

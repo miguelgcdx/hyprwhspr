@@ -1,0 +1,220 @@
+"""FIFO to real HTTP to delivery, with fake microphone, desktop and provider."""
+
+import http.server
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import time
+import types
+import unittest
+from unittest import mock
+
+import numpy as np
+import requests
+
+from tests import test_push_to_talk_lock as ptt
+from tests.test_rest_api_backend import Config, RestApiBackend
+from tests.test_suspend_resume_recovery import _import_main_isolated, patch_app_global
+from cli import record
+from text_injector import TextInjector
+from whisper_manager import WhisperManager
+
+
+class BatchRecoveryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.main = _import_main_isolated()
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.requests = []
+        self.release = threading.Event()
+        self.entered = threading.Event()
+        self.send_headers_first = False
+        self.status = 200
+        fixture = self
+
+        class Provider(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                fixture.requests.append(self.rfile.read(int(self.headers['Content-Length'])))
+                number = len(fixture.requests)
+                fixture.entered.set()
+                try:
+                    if not fixture.send_headers_first:
+                        fixture.release.wait(5)
+                    self.send_response(fixture.status)
+                    self.end_headers()
+                    if fixture.send_headers_first:
+                        fixture.release.wait(5)
+                    self.wfile.write(json.dumps({'text': f'take {number}'}).encode())
+                except BrokenPipeError:
+                    pass
+
+            def log_message(self, *args):
+                pass
+
+        provider = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Provider)
+        self.addCleanup(provider.server_close)
+        self.addCleanup(provider.shutdown)
+        threading.Thread(target=provider.serve_forever, daemon=True).start()
+        self.config = Config(transcription_backend='rest-api', recording_mode='push_to_talk',
+                             rest_endpoint_url=f'http://127.0.0.1:{provider.server_port}/',
+                             rest_fallback_endpoint_urls=[], rest_timeout=4)
+        self.config.get_hallucination_markers = lambda: []
+        self.config.get_word_overrides = lambda: {}
+        self.config.get_filter_filler_words = lambda: False
+        for key, value in [('DATA_DIR', self.root), ('VISUALIZER_STATE_FILE', self.root / 'state')]:
+            patcher = patch_app_global(self.main.hyprwhsprApp, key, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.clock = types.SimpleNamespace(now=time.time())
+        self.app = self.make_app()
+        self.addCleanup(self.release.set)
+
+    def make_app(self):
+        app = ptt.PushToTalkLockTests._app(self, mock_start=False, mock_stop=False)
+        del app._process_audio, app._show_mic_osd, app._set_visualizer_state
+        app._mic_osd_runner = mock.Mock()
+        app._cancel_pending_hide_lock = threading.Lock()
+        app._osd_generation = 0
+        app._longform_active = app.is_processing = False
+        app._mark_delivery_healthy = mock.Mock()
+        app.config = self.config
+        app.whisper_manager = WhisperManager(self.config)
+        backend = RestApiBackend(app.whisper_manager)
+        backend._requests = requests
+        app.whisper_manager._backend = backend
+        app.whisper_manager.ready = True
+        app.audio_capture.stop_result = np.linspace(-.3, .3, 8000, dtype=np.float32)
+        app.audio_capture.start_recording = mock.Mock(return_value=True)
+        app.text_injector = TextInjector.__new__(TextInjector)
+        injector = app.text_injector
+        injector.config_manager = self.config
+        injector._delivery_lock = threading.Lock()
+        injector._last_text_lock = threading.Lock()
+        injector.stream_busy = lambda: False
+        injector._get_active_window_info = mock.Mock(return_value={'address': 'a', 'title': 'tab'})
+        injector._copy_text_to_clipboard = mock.Mock(return_value=True)
+        injector._inject_via_clipboard_and_hotkey = mock.Mock(return_value=True)
+        injector._should_append_trailing_space = lambda text: False
+        server = self.main.RecordingControlServer(
+            self.root / 'fifo', self.root / 'socket', app._handle_control_command,
+            lambda: app.is_recording, on_recover=app._handle_recovery)
+        app._recording_control_server = server
+        self.assertTrue(server.prepare_fifo())
+        self.assertTrue(server.start())
+        self.addCleanup(server.stop)
+        return app
+
+    def send(self, commands):
+        with (self.root / 'fifo').open('w') as fifo:
+            fifo.write(commands)
+
+    def wait(self, condition):
+        deadline = time.monotonic() + 4
+        while not condition() and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(condition())
+
+    def retry(self):
+        with mock.patch.object(record, 'SOCKET_FILE', self.root / 'socket'):
+            record.record_recovery_command('retry')
+
+    def test_slow_response_does_not_block_second_capture_or_reorder_pastes(self):
+        app = self.app
+        app._SLOW_SECONDS = .05
+        self.send('start:es\nrelease\n')
+        self.assertTrue(self.entered.wait(3))
+        self.wait(lambda: mock.call('slow') in app._mic_osd_runner.set_detail.call_args_list)
+        self.send('start:fr\n')
+        self.wait(lambda: app.audio_capture.start_recording.call_count == 2)
+        self.assertTrue(app.is_recording)
+        app.audio_capture.stop_result = -app.audio_capture.stop_result
+        self.send('release\n')
+        self.wait(lambda: app.audio_manager.play_stop_sound.call_count == 2)
+        self.assertEqual(len(self.requests), 1)
+        self.release.set()
+        self.wait(lambda: not app.is_processing)
+        self.assertEqual(len(self.requests), 2)
+        self.assertIn(b'\r\nes\r\n', self.requests[0])
+        self.assertIn(b'\r\nfr\r\n', self.requests[1])
+        self.assertEqual([c.args[0] for c in app.text_injector._inject_via_clipboard_and_hotkey.call_args_list],
+                         ['take 1', 'take 2'])
+
+    def test_focus_change_copies_instead_of_pasting(self):
+        with mock.patch.dict(os.environ, HYPRLAND_INSTANCE_SIGNATURE='fixture'):
+            self.send('start\nstop\n')
+            self.assertTrue(self.entered.wait(3))
+            self.app.text_injector._get_active_window_info.return_value['title'] = 'different'
+            self.release.set()
+            self.wait(lambda: not self.app.is_processing)
+            self.app.text_injector._inject_via_clipboard_and_hotkey.assert_not_called()
+            self.app.text_injector._copy_text_to_clipboard.assert_called_once_with('take 1')
+
+    def test_warm_response_body_timeout_does_not_replay_or_switch_destination(self):
+        self.release.set()
+        self.send('start\nrelease\n')
+        self.assertTrue(self.entered.wait(3))
+        self.wait(lambda: not self.app.is_processing)
+        self.release.clear()
+        self.send_headers_first = True
+        self.config.settings['rest_timeout'] = .2
+        self.send('start\nrelease\n')
+        self.wait(lambda: len(self.requests) >= 2)
+        self.wait(lambda: not self.app.is_processing)
+        path, = (self.root / 'timed-out').glob('*.npz')
+        self.config.settings['rest_endpoint_url'] += 'other'
+        with self.assertRaises(SystemExit):
+            self.retry()
+        self.assertTrue(path.exists())
+        self.assertEqual(len(self.requests), 2)
+        self.app.text_injector._inject_via_clipboard_and_hotkey.assert_called_once()
+
+    def test_timeout_restart_failed_retry_then_explicit_copy_once(self):
+        self.config.settings['rest_timeout'] = .2
+        self.send('start:es\nrelease\n')
+        self.assertTrue(self.entered.wait(3))
+        self.wait(lambda: not self.app.is_processing)
+        folder = self.root / 'timed-out'
+        path, = folder.glob('*.npz')
+        self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        with np.load(path, allow_pickle=False) as saved:
+            np.testing.assert_array_equal(saved['audio'], self.app.audio_capture.stop_result)
+        self.app._mic_osd_runner.set_detail.assert_called_with('retry')
+        self.app._recording_control_server.stop()
+        self.app = self.make_app()
+        self.assertEqual(len(self.requests), 1)
+        self.config.settings['rest_timeout'] = 3
+        self.config.settings.update(rest_hedge_enabled=True, rest_hedge_delay=.001)
+        self.status = 500
+        self.retry()
+        self.wait(lambda: len(self.requests) == 2)
+        with self.assertRaises(SystemExit):
+            self.retry()
+        self.release.set()
+        self.wait(lambda: not self.app.is_processing)
+        self.assertTrue(path.exists())
+        self.status = 200
+        copy = self.app.text_injector._copy_text_to_clipboard
+        copy.return_value = False
+        self.retry()
+        self.wait(lambda: not self.app.is_processing)
+        self.assertTrue(path.exists())
+        copy.return_value = True
+        self.retry()
+        self.wait(lambda: not self.app.is_processing)
+        self.assertFalse(path.exists())
+        with self.assertRaises(SystemExit):
+            self.retry()
+        self.assertEqual(len(self.requests), 4)
+        self.assertEqual(copy.call_args_list, [mock.call('take 3'), mock.call('take 4')])
+        for request in self.requests:
+            self.assertIn(b'\r\nes\r\n', request)
+            self.assertEqual(request.split(b'RIFF')[1].split(b'\r\n--')[0],
+                             self.requests[0].split(b'RIFF')[1].split(b'\r\n--')[0])
+        self.app.text_injector._inject_via_clipboard_and_hotkey.assert_not_called()

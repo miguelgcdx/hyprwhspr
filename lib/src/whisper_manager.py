@@ -312,7 +312,9 @@ class WhisperManager:
         """Check if whisper is ready for transcription"""
         return self.ready
 
-    def transcribe_audio(self, audio_data: np.ndarray, sample_rate: int = 16000, language_override: Optional[str] = None) -> str:
+    def transcribe_audio(self, audio_data: np.ndarray, sample_rate: int = 16000,
+                         language_override: Optional[str] = None, *,
+                         recover_timeout=False, manual_retry=False) -> str:
         """
         Transcribe audio data using whisper
 
@@ -400,6 +402,9 @@ class WhisperManager:
                 # Stateless backend; usable even if initialize() never ran
                 active = BACKENDS['rest-api'](self)
                 self._backend = active
+            if recover_timeout:
+                return active.transcribe(audio_data, sample_rate, language_override=language_override,
+                                         recover_timeout=True, manual_retry=manual_retry)
             return active.transcribe(audio_data, sample_rate, language_override=language_override)
 
         if backend == 'realtime-ws':

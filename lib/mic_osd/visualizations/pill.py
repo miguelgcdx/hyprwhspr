@@ -38,6 +38,7 @@ class PillVisualization(BaseVisualization):
 
     def __init__(self):
         super().__init__()
+        self.detail = ""
         self.num_bars = self.NUM_BARS
         self.bar_heights = np.zeros(self.num_bars, dtype=np.float64)
         self.state_manager = StateManager()
@@ -134,7 +135,8 @@ class PillVisualization(BaseVisualization):
         self.bar_heights += (target - self.bar_heights) * blend
 
     def _pill_geometry(self, width: int, height: int):
-        pill_w = min(self.PILL_WIDTH, width - 4)
+        preferred = 198 if self.detail == 'retry' else 152 if self.detail == 'slow' else self.PILL_WIDTH
+        pill_w = min(preferred, width - 4)
         pill_h = min(self.PILL_HEIGHT, height - 4)
         x = (width - pill_w) / 2.0
 
@@ -174,6 +176,24 @@ class PillVisualization(BaseVisualization):
         x, y, pill_w, pill_h = self._pill_geometry(width, height)
         center_x = x + pill_w / 2.0
         center_y = y + pill_h / 2.0
+        if self.detail in ('slow', 'retry'):
+            lines = (('Still transcribing…',) if self.detail == 'slow'
+                     else ('Audio saved · Retry', 'hyprwhspr record retry'))
+            cr.save()
+            cr.select_font_face('Sans')
+            cr.set_source_rgba(1, 1, 1, 1)
+            for index, line in enumerate(lines):
+                cr.set_font_size(13)
+                extent = cr.text_extents(line)
+                if extent.width > pill_w - 20:
+                    cr.set_font_size(13 * (pill_w - 20) / extent.width)
+                    extent = cr.text_extents(line)
+                baseline = center_y + (index - (len(lines) - 1) / 2) * 15
+                cr.move_to(center_x - extent.width / 2 - extent.x_bearing,
+                           baseline - extent.height / 2 - extent.y_bearing)
+                cr.show_text(line)
+            cr.restore()
+            return
         total_width = (
             self.num_bars * self.BAR_WIDTH
             + (self.num_bars - 1) * self.BAR_GAP

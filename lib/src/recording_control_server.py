@@ -36,12 +36,13 @@ class RecordingControlServer:
         self._capture_subscriber = None
         self._capture_subscriber_mode = None
         self._capture_payload_sent = False
+        self._capture_batch_pending = False
         self._capture_subscriber_lock = threading.Lock()
         self._capture_subscriber_done = threading.Event()
 
     @classmethod
     def parse_commands(cls, raw_data):
-        """Return the last valid ``(action, language)`` command, if any."""
+        """Return every valid (action, language) pair in wire order."""
         parsed = []
         for line in (line.strip() for line in raw_data.splitlines()):
             if not line:
@@ -52,7 +53,7 @@ class RecordingControlServer:
                 parsed.append(("start", language))
             elif lower in cls._VALID_COMMANDS:
                 parsed.append((lower, None))
-        return parsed[-1] if parsed else None
+        return parsed
 
     def prepare_fifo(self):
         """Ensure the control path is a FIFO, replacing legacy regular files."""
@@ -153,6 +154,7 @@ class RecordingControlServer:
         with self._capture_subscriber_lock:
             subscriber = self._capture_subscriber
             self._capture_subscriber_mode = None
+            self._capture_batch_pending = False
             self._capture_payload_sent = False
         if subscriber is not None:
             try:
@@ -182,17 +184,29 @@ class RecordingControlServer:
                 self._stop_event = None
         return all_stopped
 
+    def claim_batch_capture(self):
+        """Bind the occupied slot to this take until its worker completes."""
+        with self._capture_subscriber_lock:
+            if self._capture_subscriber_mode is None or self._capture_batch_pending:
+                return False
+            self._capture_batch_pending = True
+            return True
+
     def has_capture_subscriber(self):
         with self._capture_subscriber_lock:
-            return self._capture_subscriber_mode is not None
+            return self._capture_subscriber_mode is not None and not self._capture_batch_pending
 
     def is_trace_capture(self):
         with self._capture_subscriber_lock:
             return self._capture_subscriber_mode == "trace"
 
-    def notify_capture(self, text, final):
+    def notify_capture(self, text, final, *, batch=False):
         """Stream transcription text and signal completion to the subscriber."""
         with self._capture_subscriber_lock:
+            if batch != self._capture_batch_pending:
+                return
+            if batch and final:
+                self._capture_batch_pending = False
             subscriber = self._capture_subscriber
             if text and self._capture_subscriber_mode == "trace":
                 if self._capture_payload_sent:
@@ -202,7 +216,7 @@ class RecordingControlServer:
             if subscriber is None:
                 if final:
                     self._capture_subscriber_done.set()
-                    if not self._is_recording():
+                    if batch or not self._is_recording():
                         self._capture_subscriber_mode = None
                         self._capture_payload_sent = False
                 return
@@ -213,19 +227,24 @@ class RecordingControlServer:
                     print(f"[CAPTURE] Subscriber write failed: {exc}", flush=True)
             if final:
                 self._capture_subscriber_done.set()
-                if not self._is_recording():
+                if batch or not self._is_recording():
                     self._capture_subscriber_mode = None
                     self._capture_payload_sent = False
 
     def _dispatch_fifo(self, raw_data, stop_event):
-        command = self.parse_commands(raw_data)
-        if command is None:
+        commands = self.parse_commands(raw_data)
+        if not commands:
             lines = [line.strip() for line in raw_data.splitlines() if line.strip()]
             if lines:
                 print(f"[CONTROL] No valid commands in: {lines}", flush=True)
             return
-        if not stop_event.is_set() and stop_event is self._stop_event:
-            self._on_command(*command)
+        for command in commands:
+            if stop_event.is_set() or stop_event is not self._stop_event:
+                break
+            try:
+                self._on_command(*command)
+            except Exception as exc:
+                print(f"[CONTROL] {command[0]} failed: {exc}", flush=True)
 
     def _fifo_listener(self, stop_event):
         while not stop_event.is_set():
@@ -425,7 +444,8 @@ class RecordingControlServer:
                     if not peek:
                         client_disconnected = True
                         break
-            if client_disconnected and not stop_event.is_set() and self._is_recording():
+            if (client_disconnected and not stop_event.is_set() and self._is_recording()
+                    and self.has_capture_subscriber()):
                 print("[CAPTURE] Client disconnected, cancelling recording", flush=True)
                 self._write_fifo("cancel\n")
         except Exception as exc:
@@ -491,7 +511,7 @@ class RecordingControlServer:
                 except OSError:
                     pass
                 return
-            elif isinstance(request, dict) and request.get('verb') in ('copy_last', 'paste_last', 'clear_last'):
+            elif isinstance(request, dict) and request.get('verb') in ('copy_last', 'paste_last', 'clear_last', 'retry'):
                 if stop_event.is_set() or stop_event is not self._stop_event:
                     raise RuntimeError('daemon is shutting down')
                 if self._on_recover is None:

@@ -404,6 +404,15 @@ sys.exit(main())
             self._process = None
             self._orphaned_daemon_pid = None
 
+    def set_detail(self, detail: str) -> bool:
+        if self._style != 'pill' or detail not in ('slow', 'retry') or not self.is_available():
+            return False
+        self._atomic_write_runtime_file(VISUALIZER_STATE_FILE.with_name('pill_detail'), detail)
+        return True
+
+    def clear_detail(self):
+        VISUALIZER_STATE_FILE.with_name('pill_detail').unlink(missing_ok=True)
+
     def set_state(self, state: str):
         """
         Set the visualizer state.
@@ -413,12 +422,14 @@ sys.exit(main())
         """
         try:
             VISUALIZER_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            self.clear_detail()
             VISUALIZER_STATE_FILE.write_text(state)
         except Exception as e:
             print(f"[MIC-OSD] Failed to write visualizer state: {e}", flush=True)
 
     def clear_state(self):
         """Clear the visualizer state file."""
+        self.clear_detail()
         try:
             if VISUALIZER_STATE_FILE.exists():
                 VISUALIZER_STATE_FILE.unlink()
