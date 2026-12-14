@@ -78,6 +78,43 @@ def _safe_error(exc):
     return f'{type(exc).__name__}: {text}' if text else type(exc).__name__
 
 
+# Match transport frames only on failure. Looking at the innermost known
+# operation distinguishes an implicit connect inside send() from an upload.
+_TRANSPORT_PHASES = {
+    ('socket', 'getaddrinfo'): 'dns',
+    ('urllib3.util.connection', 'create_connection'): 'connect',
+    ('ssl', 'do_handshake'): 'tls',
+    ('http.client', 'send'): 'send-request',
+    ('http.client', 'getresponse'): 'wait-response-headers',
+    ('requests.models', 'generate'): 'read-response-body',
+}
+
+
+def _post_with_diagnostics(session, url, request):
+    started = time.monotonic()
+    try:
+        return session.post(url, **request)
+    except Exception as failure:
+        phase = 'unknown'
+        errors = []
+        seen = set()
+        error = failure
+        while error is not None and id(error) not in seen:
+            seen.add(id(error))
+            errors.append(type(error).__name__)
+            trace = error.__traceback__
+            while trace:
+                frame = trace.tb_frame
+                operation = (frame.f_globals.get('__name__'), frame.f_code.co_name)
+                phase = _TRANSPORT_PHASES.get(operation, phase)
+                trace = trace.tb_next
+            error = error.__cause__ or error.__context__
+        # Log types only: exception messages may contain URLs and credentials.
+        log(f'[REST] POST failed phase={phase} elapsed={time.monotonic() - started:.3f}s '
+            f'errors={" <- ".join(errors)}')
+        raise
+
+
 class _Connection:
     """A requests session and whether it has already served a request.
 
@@ -336,7 +373,7 @@ class RestApiBackend(TranscriptionBackend):
         """
         requests = self._requests_client()
         try:
-            response = connection.session.post(url, **request)
+            response = _post_with_diagnostics(connection.session, url, request)
         except requests.exceptions.ConnectTimeout:
             raise
         except requests.exceptions.ConnectionError as exc:
@@ -350,7 +387,7 @@ class RestApiBackend(TranscriptionBackend):
                 'retrying once on a fresh connection')
             connection.warm = False
             connection.close()
-            response = connection.session.post(url, **request)
+            response = _post_with_diagnostics(connection.session, url, request)
         connection.warm = True
         return response
 
@@ -636,7 +673,7 @@ class RestApiBackend(TranscriptionBackend):
                         # fallback, or redirect that could replay the body.
                         request['allow_redirects'] = False
                         with self._new_session() as session:
-                            response = session.post(request_url, **request)
+                            response = _post_with_diagnostics(session, request_url, request)
                     else:
                         response = self._send(request_url, request, hedge,
                                               retry_stale=not recover_timeout)
