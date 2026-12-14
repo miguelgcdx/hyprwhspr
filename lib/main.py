@@ -6,6 +6,7 @@ hyprwhspr - stt
 import sys
 sys.dont_write_bytecode = True
 import time
+import signal
 import math
 import threading
 import os
@@ -485,9 +486,9 @@ class hyprwhsprApp(RecordingMixin, ShortcutsMixin, SilenceMixin, FeedbackMixin, 
                 getattr(target, method)()
 
         try:
+            cleanup_step("save pending dictations", self._preserve_pending_batches)
             cleanup_step("discard pending realtime capture", self._cancel_deferred_realtime_capture)
             cleanup_step("stop recording control server", self._recording_control_server.stop)
-            cleanup_step("save pending dictations", self._preserve_pending_batches)
 
             # Remove the tray icon
             cleanup_step("stop tray icon", lambda: call_optional('tray_icon', 'stop'))
@@ -638,6 +639,9 @@ def main():
 
     try:
         app = hyprwhsprApp()
+        # systemd sends SIGTERM. Use the same cleanup path as Ctrl+C so
+        # pending dictations are saved before the daemon exits.
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
         app.run()
     except KeyboardInterrupt:
         log("\n[SHUTDOWN] Stopping hyprwhspr...")

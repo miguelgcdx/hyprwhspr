@@ -4,6 +4,7 @@ import http.server
 import json
 import os
 import socket
+import signal
 from pathlib import Path
 import tempfile
 import threading
@@ -149,6 +150,21 @@ class BatchRecoveryTests(unittest.TestCase):
         self.assertIn(b'\r\nfr\r\n', self.requests[1])
         self.assertEqual([c.args[0] for c in app.text_injector._inject_via_clipboard_and_hotkey.call_args_list],
                          ['take 1', 'take 2'])
+
+    def test_service_termination_uses_cleanup_path(self):
+        daemon = mock.Mock()
+        def terminate():
+            handler = register.call_args.args[1]
+            handler(signal.SIGTERM, None)
+        daemon.run.side_effect = terminate
+        with mock.patch.object(self.main, '_acquire_lock_file', return_value=(True, '')), \
+             mock.patch.object(self.main, '_is_hyprwhspr_running', return_value=(False, None)), \
+             mock.patch.object(self.main, '_release_lock_file'), \
+             mock.patch.object(self.main, 'hyprwhsprApp', return_value=daemon), \
+             mock.patch.object(signal, 'signal') as register:
+            self.main.main()
+        register.assert_called_once_with(signal.SIGTERM, signal.default_int_handler)
+        daemon._cleanup.assert_called_once_with()
 
     def test_shutdown_preserves_inflight_and_queued_takes_once(self):
         self.send('start:es\nstop\n')
