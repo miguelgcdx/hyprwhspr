@@ -170,6 +170,7 @@ def build_default_config():
         'realtime_transcription_languages': None,  # Expected input languages for GPT Transcribe/Live; explicit language wins
         'realtime_conversation_history': 'turn',  # OpenAI converse mode: session|turn
         'model_idle_unload_minutes': 0,  # Unload a local model after this many idle minutes; 0 = never. Loads again as the next recording starts
+        'model_load_on_startup': True,   # false = load a local model on the first recording
         # whisper.cpp (pywhispercpp) backend settings
         'pywhispercpp_use_vad': False,               # Native Silero VAD (strips silence, reduces hallucinations); auto-downloads ~1MB ggml-silero model when enabled
         # ONNX-ASR backend settings (CPU-optimized)
@@ -189,7 +190,7 @@ def build_default_config():
         'cohere_transcribe_compile': False,      # torch.compile encoder for faster throughput (adds warmup on first call)
         # Audio feedback settings
         'audio_feedback': True,              # Play sounds on recording start/stop/error
-        'audio_volume': 0.5,                 # Master audio feedback volume (0.0-1.0)
+        'audio_volume': 0.5,                 # Master audio feedback volume (0.1-1.0)
         'start_sound_volume': 1.0,           # Volume multiplier for start sound
         'stop_sound_volume': 1.0,            # Volume multiplier for stop sound
         'error_sound_volume': 0.5,           # Volume multiplier for error sound

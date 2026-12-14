@@ -27,7 +27,7 @@ Models stored in: `~/.local/share/pywhispercpp/models/`
 | `base` / `base.en` | ~148 MB | Recommended (default) |
 | `small` / `small.en` | ~488 MB | Better accuracy |
 | `medium` / `medium.en` | ~1.5 GB | High accuracy |
-| `large-v3` | ~2.9 GB | Best accuracy, **requires GPU** |
+| `large-v3` | ~3.1 GB | Best accuracy, **requires GPU** |
 | `large-v3-turbo` | ~1.6 GB | Fast + accurate, **requires GPU** |
 
 > **GPU required:** `large-v3` and `large-v3-turbo` require GPU acceleration for reasonable speed.

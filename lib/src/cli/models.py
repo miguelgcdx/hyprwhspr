@@ -120,7 +120,6 @@ def model_command(action: str, model_name: str = None) -> bool:
     backend = normalize_backend(config.get_setting('transcription_backend', 'pywhispercpp'))
 
     explicit_model = model_name
-    model_name = model_name or 'base'
 
     if action == 'download' and orukeet_needs_onnx(explicit_model, backend):
         return False
@@ -179,9 +178,14 @@ def model_command(action: str, model_name: str = None) -> bool:
         if action == 'download':
             return _download_qwen(selected)
         if action == 'list':
+            notes = {
+                '1.7b-q8_0': 'recommended',
+                'oruk-fourier-2b': 'English only, non-commercial',
+            }
             print("Available Qwen3-ASR models (decoder + projector):")
             for name in QWEN3_ASR_MODELS:
-                marker = " (recommended)" if name == '1.7b-q8_0' else ""
+                note = notes.get(name)
+                marker = f" ({note})" if note else ""
                 print(f"  - {name}{marker}")
             return True
         if action == 'status':
@@ -192,7 +196,8 @@ def model_command(action: str, model_name: str = None) -> bool:
 
     if backend == 'faster-whisper':
         if action == 'download':
-            return download_faster_whisper_model(model_name)
+            return download_faster_whisper_model(
+                explicit_model or config.get_setting('faster_whisper_model') or 'base')
         elif action == 'list':
             list_faster_whisper_models()
             return True
@@ -234,7 +239,7 @@ def model_command(action: str, model_name: str = None) -> bool:
             return False
     elif backend in ('pywhispercpp', 'cpu', 'nvidia', 'amd', 'vulkan'):
         if action == 'download':
-            return download_model(model_name)
+            return download_model(explicit_model or config.get_setting('model') or 'base')
         elif action == 'list':
             list_models()
             return True

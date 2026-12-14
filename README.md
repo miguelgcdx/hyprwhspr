@@ -3,11 +3,11 @@
 </h1>
 
 <p align="center">
-    <b>Native speech-to-text for Linux</b> - Fast, accurate, private and hackable system-wide dictation
+    <b>Native speech-to-text for Linux</b> - System-wide dictation on Wayland and X11
 </p>
 
 <p align="center">
-    instant performance | Cohere / Parakeet / Whisper / Qwen3-ASR / ElevenLabs / REST API | stylish visuals
+    Local models · Optional cloud APIs · 💝 HACK IT 💝
 </p>
 
  <p align="center">
@@ -22,26 +22,22 @@ https://github.com/user-attachments/assets/4c223e85-2916-494f-b7b1-766ce1bdc991
 
 ---
 
-- **Built for Linux** - Native AUR package for Arch, or use Debian/Ubuntu/Fedora/openSUSE/NixOS
-- **Very fast defaults** - Nearly instant and accurate performance via in-memory models
-- **Offline and private** - Transcription never leaves your machine. Cloud APIs are fully optional. 
-- **Latest models** - Cohere Transcribe? Orukeet? Parakeet TDT V3? Qwen3-ASR? Latest and greatest
-- **GPU memory efficient** - Limit or zero memory usage easily, more for other local models
-- **onnx-asr for wild CPU speeds** - No GPU? Optimized for great speed on any hardware
-- **Strong CJK** - Qwen3-ASR for Chinese, Japanese and Korean
-- **Translation** - Translate non-English to English with a single config
-- **REST API or websockets** - Secure, fast wires to top clouds like Gemini, ElevenLabs, Deepgram
-- **Live streaming** - Self-host NeMo or Phonon: watch words form, or type as you speak (experimental)
-- **Themed visualizer** - Visualizes your voice, will automatch Omarchy and Noctalia themes
-- **Word overrides and prompts** - Custom hot keys, common words, and more
-- **Multi-lingual** - Great performance in many languages
-- **Long form mode with saving** - Pause, think, resume, pause: submit... Bam!
-- **Auto-paste anywhere** - Instant paste into any active buffer, or even auto enter (optional)
-- **Audio ducking 🦆** - Reduces or pauses other audio on record (optional)
-
----
-
-**Why hyprwhspr?** There are a lotta dictation apps. This one is built ground-up for performance and stability: your hardware will auto-optimize to the **best possible accuracy and speed**. Actively maintained, at the leading edge, fully featured, strictly offline unless you use an API, and works on both Wayland and X11.
+- **Built for Linux** — Arch, Debian, Ubuntu, Fedora, openSUSE and NixOS.
+- **Wayland and X11** — Hyprland, Niri, Sway, GNOME, KDE Plasma, XFCE and more.
+- **Fast defaults** — Models stay loaded between recordings.
+- **Offline and private** — Local transcription stays on your machine. Cloud is optional.
+- **Local models** — Cohere Transcribe, Parakeet TDT V3, Orukeet, Whisper and Qwen3-ASR.
+- **CPU or GPU** — Parakeet via onnx-asr on CPU; CUDA and Vulkan on supported backends.
+- **Free up GPU memory** — Unload models on demand or when idle.
+- **Multilingual** — Many languages, including Qwen3-ASR for Chinese, Japanese and Korean.
+- **Translation** — Translate speech to English with a compatible Whisper model.
+- **REST and WebSockets** — Cloud or your own server; optional preview and experimental live typing.
+- **Themed visualizer** — Match Omarchy or Noctalia, with optional status-bar controls.
+- **Word overrides and prompts** — Tune vocabulary, replace words and remove fillers.
+- **Five recording modes** — Toggle, push-to-talk, auto, continuous and long-form with pause and save.
+- **Auto-paste** — Text in the focused app, with per-app rules and optional auto-submit.
+- **Audio ducking 🦆** — Lower or pause other audio while recording.
+- **Files and scripts** — Transcribe WAV or MP3 files, or send dictation through your own tools.
 
 ---
 
@@ -63,24 +59,16 @@ https://github.com/user-attachments/assets/4c223e85-2916-494f-b7b1-766ce1bdc991
 
 ### Install
 
----
-
 #### Arch Linux
 
-On the AUR:
+Install from the AUR:
 
 ```bash
-# Install for stable
+# Stable
 yay -S hyprwhspr
 
-# Or install for bleeding edge
+# Or bleeding edge
 yay -S hyprwhspr-git
-```
-
-Then run the interactive setup:
-
-```bash
-hyprwhspr setup
 ```
 
 #### Ubuntu, Debian, Fedora, openSUSE
@@ -113,35 +101,32 @@ cd hyprwhspr
 Use the [Nix flake and NixOS module](docs/integrations/NIX.md) for x86_64 Linux
 with Whisper.cpp CPU transcription. 
 
-We'd appreciate [issue reports and requests](https://github.com/goodroot/hyprwhspr/issues)!
+### Setup
 
----
-
-**Setup:** pick a backend, review your preferences and choose desktop integrations. Setup asks before changing your bar or desktop shortcuts. Backend and model downloads can take several minutes. Follow the final checks and any remaining steps before trying dictation.
-
-Want to choose everything? Answer no to recommended settings.
-
-For automatic backend selection and default settings:
+Choose your backend and desktop integrations. If the installer hasn't already
+walked you through setup, run:
 
 ```bash
+# choose your options
+hyprwhspr setup
+
+# select a backend for your hardware
 hyprwhspr setup auto
 ```
 
-Authentication may still ask for your password.
-
 ### First use
 
-> Ensure your microphone of choice is available in audio settings!
+Select your microphone in your desktop’s audio settings, then focus the app you want to dictate into.
 
 1. **Log out and back in** if setup asked you to
-2. **Press `Super+Alt+D`** to start dictation - _beep!_
+2. **Press `Super+Alt+D`** to start recording
 3. **Speak naturally**
-4. **Press `Super+Alt+D`** again to stop dictation - _boop!_
-5. **Bam!** Text appears in active buffer!
+4. **Press `Super+Alt+D`** again to transcribe
+5. Text appears in the focused app
 
 > **Recording indicator:** when enabled and its dependencies are available, supported desktops show an overlay or a status notification. Noctalia / Omarchy can match the overlay to your shell theme. See [Themed visualizer](docs/usage/FEEDBACK.md#themed-visualizer) for details.
 
-Any snags, please [create an issue](https://github.com/goodroot/hyprwhspr/issues/new/choose).
+Need help? [Create an issue](https://github.com/goodroot/hyprwhspr/issues/new/choose).
 
 ### Updating
 
@@ -151,15 +136,16 @@ yay -Syu hyprwhspr
 
 # Installed with install.sh
 hyprwhspr update
-
-# Old git-clone installs: re-run the installer once to move to releases
-curl -fsSL https://hyprwhspr.com/install.sh | bash
-
-# Either way, setup is idempotent if you need to re-run it
-hyprwhspr setup
 ```
 
-Managed release rollout and recovery: [installation guide](docs/MANAGED_INSTALLATION.md).
+For an old git-clone install, re-run the installer once to move to managed releases:
+
+```bash
+curl -fsSL https://hyprwhspr.com/install.sh | bash
+```
+
+See the [installation guide](docs/MANAGED_INSTALLATION.md) for managed release
+updates and recovery, or the [Nix guide](docs/integrations/NIX.md) for Nix updates.
 
 ### CLI commands
 
@@ -196,15 +182,30 @@ All of it at **[hyprwhspr.com/docs](https://hyprwhspr.com/docs/)**, or here:
 - **[Troubleshooting](docs/TROUBLESHOOTING.md)** covers common issues
 - **Still stuck?** [Create an issue](https://github.com/goodroot/hyprwhspr/issues/new/choose) - logs helpful!
 
-## License
-
-MIT License - see [LICENSE](LICENSE) file.
-
 ## Contributing
 
-Start with an issue - happy to help! Pull requests best begin there too.
+Have a bug report or an idea? [Start an issue](https://github.com/goodroot/hyprwhspr/issues/new/choose) before opening a pull request so we can agree on the approach.
+GitHub stars and AUR votes help others find the project, too.
 
-Upvotes on the AUR and/or GitHub stars are also a nice way to show appreciation.
+### Development setup
+
+Install the system dependencies (see the manual install above) and [configure Parakeet and its model](docs/backends/PARAKEET.md) for this example.
+Stop the installed service before running your checkout: `systemctl --user stop hyprwhspr.service`.
+
+```bash
+git clone <your-fork>
+cd hyprwhspr
+python -m venv --system-site-packages .venv
+source .venv/bin/activate
+pip install -r requirements-onnx-asr.txt
+./bin/hyprwhspr
+```
+
+An activated venv inside the checkout runs both the app and CLI. Use the requirements file for your backend if you choose a different model.
+
+## License
+
+[MIT](LICENSE).
 
 ---
 

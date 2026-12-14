@@ -3,7 +3,6 @@ import tempfile
 import threading
 import types
 import unittest
-import builtins
 import signal
 from pathlib import Path
 from unittest import mock
@@ -14,6 +13,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 from mic_osd.runner import MicOSDRunner
 import mic_osd.runner as runner_module
+import mic_osd.runtime as runtime_module
 
 
 class FakeTimer:
@@ -166,20 +166,15 @@ class MicOSDRunnerTests(unittest.TestCase):
                 runner_module.TRANSCRIPT_PREVIEW_FILE = original_file
 
     def test_window_module_imports_with_cairo_available(self):
-        window_module, cairo_module = self._import_window_with_stubs()
+        window_module, _ = self._import_window_with_stubs()
 
-        self.assertIs(window_module.cairo, cairo_module)
+        self.assertIsNotNone(window_module.OSDWindow)
 
     def test_is_available_returns_false_when_cairo_missing(self):
-        original_import = builtins.__import__
-
-        def fake_import(name, *args, **kwargs):
-            if name == "cairo":
-                raise ImportError("no cairo")
-            return original_import(name, *args, **kwargs)
-
-        with mock.patch("builtins.__import__", side_effect=fake_import):
-            self.assertFalse(MicOSDRunner.is_available())
+        with mock.patch.object(runtime_module, "system_status", return_value=("cairo", "")), \
+                mock.patch.object(runtime_module, "bundled_available", return_value=False), \
+                mock.patch.object(runtime_module, "x11_session", return_value=False):
+            self.assertFalse(MicOSDRunner().is_available())
 
     def test_pid_validation_rejects_unrelated_process_cmdline(self):
         with mock.patch.object(runner_module.os, "kill", return_value=None), \

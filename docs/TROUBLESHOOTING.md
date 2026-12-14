@@ -177,6 +177,8 @@ A stuck audio stream heals itself: under systemd the service restarts once idle.
 systemctl --user restart pipewire pipewire-pulse wireplumber
 ```
 
+If a USB mic often fails on the first recording after it sits idle, raise `stream_start_retry_delay`. It sets the wait in seconds between stream start retries, and the default is `1.5`.
+
 ### Recording cuts off after a few seconds
 
 Some machines share one sound card between mic and speakers. When the speakers go idle, the card takes the mic down with them. hyprwhspr keeps what it heard and says "Microphone stalled". Keep the card awake:
@@ -213,9 +215,8 @@ This is the default. If you previously enabled it to fix `paTimedOut` errors, se
 # Check if audio feedback is enabled in config
 cat ~/.config/hyprwhspr/config.json | grep audio_feedback
 
-# Verify sound files exist (script install uses ~/hyprwhspr/share/assets/)
-ls -la /usr/lib/hyprwhspr/share/assets/   # AUR install
-ls -la ~/hyprwhspr/share/assets/           # Script install
+# Verify sound files exist (HYPRWHSPR_ROOT is set for managed installs)
+ls -la "${HYPRWHSPR_ROOT:-/usr/lib/hyprwhspr}/share/assets/"
 
 # Check which audio player is available
 which ffplay paplay pw-play aplay
@@ -229,12 +230,22 @@ which ffplay paplay pw-play aplay
 # Check installed models (routes to active backend)
 hyprwhspr model status
 
-# Download a model
-hyprwhspr model download base
+# Download the configured model
+hyprwhspr model download
 
 # Verify model in config
 cat ~/.config/hyprwhspr/config.json | grep model
 ```
+
+### Model download stalled or failed
+
+A download that sends nothing for 60 seconds stops. A checksum mismatch means the file arrived damaged. Either way, your old model stays and no partial file is left behind. Run the same command again:
+
+```bash
+hyprwhspr model download
+```
+
+If `setup auto` reported steps remaining, run each listed command, then `hyprwhspr validate`.
 
 ### NumPy ABI or dependency verification failure
 
@@ -264,9 +275,11 @@ is intentionally not automatic or globally pinned because the correct version
 depends on the failing compiled package and platform.
 
 ```bash
-# Examples only—choose the side indicated by the persisted ABI diagnostic:
-~/.local/share/hyprwhspr/venv/bin/python -m pip install --ignore-installed 'numpy<2'
-~/.local/share/hyprwhspr/venv/bin/python -m pip install --ignore-installed 'numpy>=2'
+# Examples only—choose the side indicated by the persisted ABI diagnostic.
+# Managed installs keep the venv at ~/.local/share/hyprwhspr/environments/backend-<id>/;
+# older installs use ~/.local/share/hyprwhspr/venv/.
+<venv>/bin/python -m pip install --ignore-installed 'numpy<2'
+<venv>/bin/python -m pip install --ignore-installed 'numpy>=2'
 ```
 
 ### Stuck recording state

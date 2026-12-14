@@ -84,7 +84,7 @@ Set a per-language prompt using `whisper_prompt_{lang}`:
 
 ## Decoding strategy
 
-Controls how Whisper searches for the best transcription. Applies to `pywhispercpp` and `faster-whisper` backends.
+Controls how Whisper searches for the best transcription. `sampling_strategy` applies to `pywhispercpp` only; `faster-whisper` always uses beam search. `beam_size` applies to both.
 
 ```jsonc
 {

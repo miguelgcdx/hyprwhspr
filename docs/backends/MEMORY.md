@@ -16,7 +16,7 @@ Roughly, at default settings:
 | Whisper `large-v3` | whisper.cpp · faster-whisper | ~3 GB |
 | Qwen3-ASR 0.6B | [Qwen3-ASR](QWEN3_ASR.md) | ~1.0 GB + context |
 | Qwen3-ASR 1.7B | Qwen3-ASR | ~2.4 GB + context |
-| Cohere Transcribe | [Cohere Transcribe](COHERE_TRANSCRIBE.md) | 4 GB VRAM · 8 GB RAM on CPU |
+| Cohere Transcribe | [Cohere Transcribe](COHERE_TRANSCRIBE.md) | ~4 GB weights on GPU · ~8 GB on CPU, plus inference overhead |
 | — | [REST API](REST_API.md) · [Realtime WebSocket](REALTIME_WEBSOCKET.md) | none |
 
 Whisper figures are model sizes; expect some overhead on top. Qwen3-ASR's context adds ~0.9 GB at the default 8192 tokens.
@@ -72,3 +72,15 @@ By default, an alert marks the unload and recording status explains the wait. [`
 If the model cannot load, the audio is kept. The notification gives the command to transcribe it. Cancelled audio is discarded. If saving fails too, the notification says the dictation was lost.
 
 Unloading by hand still holds until `hyprwhspr model reload`, including across suspend and resume. Reload also wakes a model unloaded by the idle timer; if it is already loaded, nothing changes.
+
+## Load on first use
+
+Skip the load at start:
+
+```jsonc
+{
+    "model_load_on_startup": false   // true (default) = load at start
+}
+```
+
+The service starts without the model. The first recording loads it while you speak. In long-form mode, the first start loads it; start again once it is ready. Cloud backends load at start. Pair it with `model_idle_unload_minutes` to let the model go again.

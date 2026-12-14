@@ -298,44 +298,7 @@ class hyprwhsprApp(RecordingMixin, ShortcutsMixin, SilenceMixin, FeedbackMixin, 
         self._recording_control_server.prepare_fifo()
 
         # Pre-initialize mic-osd daemon (eliminates latency on recording)
-        self._mic_osd_runner = None
-        if self.config.get_setting('mic_osd_enabled', True):
-            try:
-                from mic_osd import MicOSDRunner, NotificationPresenter
-                def _use_notification_status(reason: str):
-                    if _looks_like_wlroots_session():
-                        log(f"[INIT] {reason}, falling back to notifications")
-                    presenter = NotificationPresenter(
-                        active_timeout_ms=self.config.get_setting('notification_timeout_ms', 5000))
-                    if presenter.is_available():
-                        self._mic_osd_runner = presenter
-                        log("[INIT] Recording status via notifications")
-                    else:
-                        log("[WARN] No layer-shell overlay and no desktop notifications; recording has no status indicator")
-
-                if MicOSDRunner.is_available() and MicOSDRunner.layer_shell_active():
-                    # Feed the OSD meter from the capture stream (issue #205).
-                    # get_viz_frame's default num_buckets must match the
-                    # waveform visualization's num_bars (32).
-                    runner = MicOSDRunner(
-                        level_source=self.audio_capture.get_viz_frame,
-                        style=self.config.get_setting('mic_osd_style', 'waveform'),
-                    )
-                    if runner._ensure_daemon():  # Start daemon now
-                        self._mic_osd_runner = runner
-                        log("[INIT] Mic-OSD daemon started")
-                    else:
-                        log("[WARN] Failed to start mic-osd daemon")
-                        _use_notification_status("mic-osd daemon failed to start")
-                else:
-                    # No layer-shell (e.g. GNOME/Mutter): the overlay would steal
-                    # keyboard focus and swallow the paste keystroke. Show recording
-                    # status via desktop notifications instead.
-                    _use_notification_status("layer-shell not supported")
-            except Exception as e:
-                log(f"[WARN] Failed to initialize recording status indicator: {e}")
-                import traceback
-                traceback.print_exc()
+        self._init_mic_osd()
 
         if hasattr(self.whisper_manager, 'set_realtime_partial_callback'):
             self.whisper_manager.set_realtime_partial_callback(self._set_mic_osd_preview_text)
@@ -349,6 +312,48 @@ class hyprwhsprApp(RecordingMixin, ShortcutsMixin, SilenceMixin, FeedbackMixin, 
 
         # Publish the system tray icon
         self._setup_tray_icon()
+
+    def _init_mic_osd(self):
+        """Choose and start the recording-status presenter."""
+        self._mic_osd_runner = None
+        if self.config.get_setting('mic_osd_enabled', True):
+            try:
+                from mic_osd import MicOSDRunner, NotificationPresenter, assess_overlay
+                def _use_notification_status(reason: str):
+                    if _looks_like_wlroots_session():
+                        log(f"[INIT] {reason}, falling back to notifications")
+                    presenter = NotificationPresenter(
+                        active_timeout_ms=self.config.get_setting('notification_timeout_ms', 5000))
+                    if presenter.is_available():
+                        self._mic_osd_runner = presenter
+                        log("[INIT] Recording status via notifications")
+                    else:
+                        log("[WARN] No layer-shell overlay and no desktop notifications; recording has no status indicator")
+
+                # Without layer-shell, e.g. GNOME Wayland, an overlay steals the paste's focus.
+                assessment = assess_overlay()
+                if assessment.backend is not None:
+                    # Feed the OSD meter from the capture stream (issue #205).
+                    # get_viz_frame's default num_buckets must match the
+                    # waveform visualization's num_bars (32).
+                    runner = MicOSDRunner(
+                        level_source=self.audio_capture.get_viz_frame,
+                        style=self.config.get_setting('mic_osd_style', 'waveform'),
+                        assessment=assessment,
+                    )
+                    if runner._ensure_daemon():  # Start daemon now
+                        self._mic_osd_runner = runner
+                        log("[INIT] Mic-OSD daemon started" if assessment.backend == 'gtk4'
+                            else "[INIT] Mic-OSD daemon started on X11")
+                    else:
+                        log("[WARN] Failed to start mic-osd daemon")
+                        _use_notification_status("mic-osd daemon failed to start")
+                else:
+                    _use_notification_status(assessment.reason)
+            except Exception as e:
+                log(f"[WARN] Failed to initialize recording status indicator: {e}")
+                import traceback
+                traceback.print_exc()
 
     def _get_float_setting(self, key, default=0.0):
         """Coerce a config value to float; falls back to `default` if missing, invalid, or non-finite (NaN/Infinity)."""
@@ -404,7 +409,9 @@ class hyprwhsprApp(RecordingMixin, ShortcutsMixin, SilenceMixin, FeedbackMixin, 
         # Initialize whisper backend. Slow backends (e.g. cohere-transcribe loading a
         # 4 GB model onto the GPU) run in a background thread so shortcuts and the FIFO
         # listener are active immediately. Recording is blocked until ready.
-        if self.whisper_manager.configured_backend_loads_in_background():
+        if self._defer_model_load():
+            pass
+        elif self.whisper_manager.configured_backend_loads_in_background():
             log(f"\n[INIT] Loading model in background (shortcuts active, recording will unblock when ready)...")
             self._start_backend_init_background()
         else:
@@ -418,6 +425,7 @@ class hyprwhsprApp(RecordingMixin, ShortcutsMixin, SilenceMixin, FeedbackMixin, 
                 # Stay alive with recording blocked; the record gate retries init
                 log("[ERROR] Failed to initialize backend - will retry on next record attempt")
                 self._backend_init_failed = True
+                self._report_backend_load_failed()
             elif self._notify_when_ready:
                 # A record attempt was refused during the load
                 self._notify_when_ready = False

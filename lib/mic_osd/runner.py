@@ -5,7 +5,6 @@ Spawns mic-osd once in daemon mode, then uses SIGUSR1/SIGUSR2 to show/hide.
 This eliminates subprocess spawn latency on each recording.
 """
 
-import glob
 import subprocess
 import signal
 import sys
@@ -27,14 +26,8 @@ except ImportError:
         MIC_OSD_LEVEL_FEED_FILE,
     )
 
-try:
-    from ..src import visualizer_runtime
-except ImportError:
-    from src import visualizer_runtime
-
-
-class LayerShellResolutionError(RuntimeError):
-    pass
+from . import runtime
+from .runtime import LayerShellResolutionError
 
 
 class MicOSDRunner:
@@ -47,11 +40,8 @@ class MicOSDRunner:
     PREVIEW_WRITE_INTERVAL_SECONDS = 0.05
     LEVEL_FEED_INTERVAL_SECONDS = 1.0 / 30
     OSD_STYLES = ('waveform', 'vu_meter', 'pill')
-    _bundled_availability = None
-    _bundled_availability_lock = threading.Lock()
-    _layer_shell_preload = None  # probe-confirmed path; fallbacks aren't cached
 
-    def __init__(self, level_source=None, style='waveform'):
+    def __init__(self, level_source=None, style='waveform', assessment=None):
         """
         Args:
             level_source: Optional callable returning (level, bucket_rms_list)
@@ -60,6 +50,7 @@ class MicOSDRunner:
                 of opening its own audio stream.
             style: Visualization style for the daemon; unknown values fall
                 back to 'waveform'.
+            assessment: The caller's OverlayAssessment; assessed on first use if omitted.
         """
         self._style = style if style in self.OSD_STYLES else 'waveform'
         self._process = None
@@ -78,215 +69,21 @@ class MicOSDRunner:
         self._visibility_condition = threading.Condition()
         self._hide_generation = 0
         self._hide_teardowns = 0
+        self._assessment = assessment
+        self._assessment_lock = threading.Lock()
     
-    @staticmethod
-    def is_available() -> bool:
-        """Check if mic-osd can run."""
-        if MicOSDRunner._system_dependencies_available():
-            return True
-        return MicOSDRunner._bundled_dependencies_available()
+    @property
+    def assessment(self):
+        """The overlay assessment this runner starts daemons from; assessed once."""
+        with self._assessment_lock:
+            if self._assessment is None:
+                self._assessment = runtime.assess_overlay()
+            return self._assessment
 
-    @staticmethod
-    def _system_dependencies_available() -> bool:
-        try:
-            import cairo  # noqa: F401
-            import gi
-            gi.require_version('Gtk', '4.0')
-            gi.require_version('Gtk4LayerShell', '1.0')
-            return True
-        except (ImportError, ValueError):
-            return False
+    def is_available(self) -> bool:
+        """An overlay backend was selected for this session."""
+        return self.assessment.backend is not None
 
-    @staticmethod
-    def _bundled_dependencies_available() -> bool:
-        with MicOSDRunner._bundled_availability_lock:
-            if MicOSDRunner._bundled_availability is not None:
-                return MicOSDRunner._bundled_availability
-            available = False
-            if visualizer_runtime.is_complete():
-                probe = (
-                    "import cairo, gi;"
-                    "gi.require_version('Gtk', '4.0');"
-                    "gi.require_version('Gtk4LayerShell', '1.0');"
-                    "from gi.repository import Gtk, Gtk4LayerShell"
-                )
-                try:
-                    result = subprocess.run(
-                        [sys.executable or 'python3', '-c', probe],
-                        env=visualizer_runtime.bundled_environment(),
-                        capture_output=True, timeout=5,
-                    )
-                    available = result.returncode == 0
-                except Exception:
-                    pass
-            MicOSDRunner._bundled_availability = available
-            return available
-
-    @staticmethod
-    def runtime_source() -> str:
-        """Return the selected layer-shell runtime source for status output."""
-        if MicOSDRunner._system_dependencies_available():
-            return "system"
-        if MicOSDRunner._bundled_dependencies_available():
-            return f"bundled {visualizer_runtime.GTK4_LAYER_SHELL_VERSION}"
-        return "unavailable"
-    
-    @staticmethod
-    def _layer_shell_ld_preload() -> str:
-        """Resolve the gtk4-layer-shell library that the Gtk4LayerShell typelib loads.
-
-        The preload must be that exact file. A second copy elsewhere on the
-        system (Ghostty's package, for one, installs /usr/lib/libgtk4-layer-shell.so)
-        keeps its own state, so the typelib's copy never hooks libwayland,
-        init_for_window() fails, and the OSD becomes an ordinary toplevel that
-        takes keyboard focus from the window dictation should paste into.
-
-        The library is loaded lazily, so the probe calls into it before reading
-        its own mappings. Inherited layer-shell preloads are dropped so the probe
-        sees only the typelib's copy. A failed probe falls back to the path
-        search rather than disabling the overlay.
-        """
-        cached = MicOSDRunner._layer_shell_preload
-        if cached and os.path.isfile(cached):
-            return cached
-        probe = (
-            "import gi; gi.require_version('Gtk4LayerShell', '1.0');"
-            "from gi.repository import Gtk4LayerShell;"
-            "Gtk4LayerShell.get_major_version();"
-            "print(*{line.split(None, 5)[5].strip() for line in open('/proc/self/maps')"
-            " if 'libgtk4-layer-shell' in line}, sep='\\n')"
-        )
-        env = os.environ.copy()
-        env['LD_PRELOAD'] = MicOSDRunner._without_layer_shell_preload(env.get('LD_PRELOAD', ''))
-        try:
-            result = subprocess.run(
-                [sys.executable or 'python3', '-c', probe],
-                env=env, capture_output=True, text=True, errors='replace', timeout=5,
-            )
-        except (OSError, subprocess.SubprocessError) as e:
-            print(f"[MIC-OSD] layer-shell library probe failed: {e}", flush=True)
-            return MicOSDRunner._layer_shell_path_search()
-        libraries = [line for line in result.stdout.splitlines() if line.strip()]
-        if result.returncode != 0 or not libraries:
-            detail = (result.stderr.strip().splitlines() or ['no library mapped'])[-1]
-            print(f"[MIC-OSD] layer-shell library probe failed: {detail}", flush=True)
-            return MicOSDRunner._layer_shell_path_search()
-        if len(libraries) > 1:
-            raise LayerShellResolutionError(
-                f"expected one mapped gtk4-layer-shell library, found {libraries}"
-            )
-        MicOSDRunner._layer_shell_preload = libraries[0]
-        return libraries[0]
-
-    @staticmethod
-    def _without_layer_shell_preload(value: str) -> str:
-        """Drop gtk4-layer-shell entries from an LD_PRELOAD value."""
-        entries = value.replace(':', ' ').split()
-        return ' '.join(e for e in entries if 'libgtk4-layer-shell' not in os.path.basename(e))
-
-    @staticmethod
-    def _layer_shell_path_search() -> str:
-        """Fallback: first gtk4-layer-shell .so in common library paths."""
-        for pattern in [
-            '/usr/lib64/libgtk4-layer-shell.so*',
-            '/usr/lib/libgtk4-layer-shell.so*',
-            '/usr/lib/*/libgtk4-layer-shell.so*',
-            '/usr/local/lib64/libgtk4-layer-shell.so*',
-            '/usr/local/lib/libgtk4-layer-shell.so*',
-        ]:
-            for candidate in sorted(glob.glob(pattern)):
-                resolved = os.path.realpath(candidate)
-                if os.path.isfile(resolved):
-                    return resolved
-        return ""
-
-    @staticmethod
-    def _layer_shell_environment() -> dict:
-        """Build the child-only environment for the selected runtime."""
-        env = os.environ.copy()
-        if MicOSDRunner._system_dependencies_available():
-            preload = MicOSDRunner._layer_shell_ld_preload()
-            if preload:
-                current = MicOSDRunner._without_layer_shell_preload(env.get('LD_PRELOAD', ''))
-                env['LD_PRELOAD'] = f"{preload} {current}".strip()
-        elif visualizer_runtime.is_complete():
-            env = visualizer_runtime.bundled_environment(env)
-        return env
-
-    @staticmethod
-    def layer_shell_active() -> bool:
-        """Return True only if the running compositor supports the layer-shell
-        protocol (Hyprland, Niri, Sway, ...). False on GNOME/Mutter and on any
-        uncertainty, so callers safely fall back to a non-overlay status display.
-
-        Probed in a subprocess to keep GTK out of the main process.
-        """
-        probe = (
-            "import gi; gi.require_version('Gtk', '4.0');"
-            "gi.require_version('Gtk4LayerShell', '1.0');"
-            "from gi.repository import Gtk, Gtk4LayerShell;"
-            "Gtk.init();"
-            "print('1' if Gtk4LayerShell.is_supported() else '0')"
-        )
-        try:
-            env = MicOSDRunner._layer_shell_environment()
-        except LayerShellResolutionError as e:
-            print(f"[MIC-OSD] Layer shell unusable: {e}", flush=True)
-            return False
-        try:
-            result = subprocess.run(
-                [sys.executable or 'python3', '-c', probe],
-                env=env, capture_output=True, timeout=5,
-            )
-            return result.stdout.decode('utf-8', 'ignore').strip() == '1'
-        except Exception:
-            return False
-
-    @staticmethod
-    def _get_distro_packages() -> tuple:
-        """Return (gtk_pkg, layer_shell_pkg) package names for current distro."""
-        # Check for common distro indicators
-        try:
-            if Path('/etc/debian_version').exists():
-                return ('python3-gi python3-cairo gir1.2-gtk-4.0', 'gir1.2-gtk4layershell-1.0')
-            elif Path('/etc/arch-release').exists():
-                return ('python-gobject python-cairo gtk4', 'gtk4-layer-shell')
-            elif Path('/etc/fedora-release').exists():
-                return ('python3-gobject python3-cairo gtk4', 'gtk4-layer-shell')
-            elif Path('/etc/os-release').exists():
-                content = Path('/etc/os-release').read_text(encoding='utf-8').lower()
-                if 'debian' in content or 'ubuntu' in content:
-                    return ('python3-gi python3-cairo gir1.2-gtk-4.0', 'gir1.2-gtk4layershell-1.0')
-                elif 'fedora' in content or 'rhel' in content:
-                    return ('python3-gobject python3-cairo gtk4', 'gtk4-layer-shell')
-                elif 'suse' in content:
-                    return ('python3-gobject python3-pycairo typelib-1_0-Gtk-4_0', 'gtk4-layer-shell')
-        except Exception:
-            pass
-        # Default to Arch-style names
-        return ('python-gobject python-cairo gtk4', 'gtk4-layer-shell')
-
-    @staticmethod
-    def get_unavailable_reason() -> str:
-        """Get reason why mic-osd is unavailable."""
-        gtk_pkg, layer_pkg = MicOSDRunner._get_distro_packages()
-        try:
-            import cairo  # noqa: F401
-        except ImportError:
-            return f"PyCairo bindings not installed. Install: {gtk_pkg}"
-        try:
-            import gi
-            gi.require_version('Gtk', '4.0')
-        except (ImportError, ValueError):
-            return f"GTK4 bindings not installed. Install: {gtk_pkg}"
-        try:
-            gi.require_version('Gtk4LayerShell', '1.0')
-        except (ImportError, ValueError):
-            if MicOSDRunner._bundled_dependencies_available():
-                return ""
-            return f"gtk4-layer-shell not installed. Install: {layer_pkg}"
-        return ""
-    
     def _ensure_daemon(self) -> bool:
         """Ensure the daemon process is running."""
         # Check in-memory reference first
@@ -335,8 +132,12 @@ sys.argv = ['mic-osd', '--daemon', '--viz', '{self._style}']
 sys.exit(main())
 """
 
+        assessment = self.assessment
+        if assessment.backend is None:
+            print(f"[MIC-OSD] Not starting daemon: {assessment.reason}", flush=True)
+            return False
         try:
-            env = self._layer_shell_environment()
+            env = runtime.child_environment(assessment)
         except LayerShellResolutionError as e:
             print(f"[MIC-OSD] Not starting daemon: {e}", flush=True)
             return False

@@ -763,16 +763,20 @@ def compute_file_hash(file_path: Path) -> str:
 
 
 def check_model_validity(model_file: Path) -> bool:
-    """Check if model file is valid"""
-    if not model_file.exists():
+    """Reject partial/corrupt official models, including files from older installs."""
+    try:
+        from .whisper_models import WHISPER_MODELS
+    except ImportError:
+        from whisper_models import WHISPER_MODELS
+    if not model_file.is_file():
         return False
-
+    name = model_file.name.removeprefix('ggml-').removesuffix('.bin')
+    metadata = WHISPER_MODELS.get(name)
+    if metadata:
+        return _pinned_model_present(model_file, *metadata)
     stored_hash = get_state(f"model_hash_{model_file.name}")
-    if stored_hash and compute_file_hash(model_file) == stored_hash:
-        return True
-
-    # No stored hash: size floor catches truncated downloads and HF error
-    # pages (smallest real model, quantized tiny, is ~31MB)
+    if stored_hash:
+        return compute_file_hash(model_file) == stored_hash
     return model_file.stat().st_size > 20_000_000
 
 
@@ -2555,6 +2559,28 @@ def _file_matches(path: Path, size: int, digest: str) -> bool:
             and compute_file_hash(path) == digest)
 
 
+_verified_models = set()
+
+
+def _pinned_model_present(path: Path, size: int, digest: str) -> bool:
+    """Size check, then a recorded or once-per-process hash: loads run this repeatedly."""
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    if not path.is_file() or st.st_size != size:
+        return False
+    if get_state(f'model_hash_{path.name}') == digest:
+        return True
+    key = (str(path), st.st_ino, st.st_size, st.st_mtime_ns, digest)
+    if key in _verified_models:
+        return True
+    if compute_file_hash(path) != digest:
+        return False
+    _verified_models.add(key)
+    return True
+
+
 def _qwen3_model_present(path: Path, size: int, digest: str) -> bool:
     """Is this model already installed, without re-hashing gigabytes?
 
@@ -2572,21 +2598,52 @@ def _qwen3_model_present(path: Path, size: int, digest: str) -> bool:
     return True
 
 
-def _qwen3_progress(role: str):
-    """urlretrieve reporthook mirroring download_pywhispercpp_model's output."""
-    def show_progress(block_num, block_size, total_size):
-        if not OutputController.is_progress_enabled():
-            return
-        downloaded = block_num * block_size
-        percent = min(100, (downloaded * 100) // total_size) if total_size > 0 else 0
-        size_mb = total_size / (1024 * 1024) if total_size > 0 else 0
-        downloaded_mb = min(downloaded, total_size or downloaded) / (1024 * 1024)
-        OutputController.write(
-            f"\r[INFO] {role}: {downloaded_mb:.1f}/{size_mb:.1f} MB ({percent}%)",
-            VerbosityLevel.NORMAL, flush=True)
-        if total_size > 0 and downloaded >= total_size:
+MODEL_DOWNLOAD_TIMEOUT = 60
+_DOWNLOAD_CHUNK = 1024 * 1024
+
+
+def _stream_model(url: str, destination: Path, size: int, label: str) -> None:
+    """Stream a pinned file; a stalled connection or read raises after the timeout."""
+    received = 0
+    shown = False
+    try:
+        with urllib.request.urlopen(url, timeout=MODEL_DOWNLOAD_TIMEOUT) as response, \
+                destination.open('xb') as output:
+            while True:
+                # One byte past the pinned size is enough to detect an oversized body.
+                block = response.read(min(_DOWNLOAD_CHUNK, size - received + 1))
+                if not block:
+                    break
+                received += len(block)
+                if received > size:
+                    raise RuntimeError('the server sent more data than the model holds')
+                output.write(block)
+                if OutputController.is_progress_enabled():
+                    shown = True
+                    OutputController.write(
+                        f"\r[INFO] {label}: {received / 2**20:.1f}/{size / 2**20:.1f} MB "
+                        f"({received * 100 // size}%)", VerbosityLevel.NORMAL, flush=True)
+    finally:
+        if shown:
             OutputController.write("\n", VerbosityLevel.NORMAL, flush=True)
-    return show_progress
+    if received < size:
+        raise RuntimeError(f'the download ended early ({received} of {size} bytes)')
+
+
+def _download_problem(exc: BaseException) -> str:
+    # urlopen wraps connect timeouts in URLError; read timeouts arrive bare.
+    if isinstance(getattr(exc, 'reason', exc), TimeoutError):
+        return f'no data arrived for {MODEL_DOWNLOAD_TIMEOUT} seconds'
+    return str(exc) or type(exc).__name__
+
+
+CHECKSUM_MISMATCH = 'the download is corrupt: its checksum does not match the published one'
+
+
+def _verified_download(partial: Path, size: int, digest: str) -> None:
+    log_info("Verifying model integrity…")
+    if not _file_matches(partial, size, digest):
+        raise RuntimeError(CHECKSUM_MISMATCH)
 
 
 def download_qwen3_asr_model(model_name: str = '1.7b-q8_0') -> bool:
@@ -2600,22 +2657,22 @@ def download_qwen3_asr_model(model_name: str = '1.7b-q8_0') -> bool:
     partials = []
     try:
         for role in ('decoder', 'projector'):
-            filename, size, digest = metadata[role]
-            destination = QWEN3_ASR_MODELS_DIR / filename
+            remote_path, size, digest = metadata[role]
+            local_name = Path(remote_path).name
+            destination = QWEN3_ASR_MODELS_DIR / local_name
+            if destination.exists():
+                log_info("Verifying model integrity…")
             if _qwen3_model_present(destination, size, digest):
-                log_success(f"Qwen3-ASR {role} present: {filename}")
+                log_success(f"Qwen3-ASR {role} present: {local_name}")
                 installed.append(destination)
                 continue
-            partial = destination.with_name(destination.name + '.partial')
+            partial = destination.with_name(f'.{destination.name}.{uuid.uuid4().hex}.partial')
             partials.append(partial)
-            partial.unlink(missing_ok=True)
             url = (f"https://huggingface.co/{metadata['repo']}/resolve/"
-                   f"{metadata['revision']}/{filename}")
-            log_info(f"Downloading Qwen3-ASR {role}: {filename}")
-            urllib.request.urlretrieve(url, partial,
-                                       reporthook=_qwen3_progress(role))
-            if not _file_matches(partial, size, digest):
-                raise RuntimeError(f"{filename} failed pinned size/SHA-256 validation")
+                   f"{metadata['revision']}/{remote_path}")
+            log_info(f"Downloading Qwen3-ASR {role}: {local_name}")
+            _stream_model(url, partial, size, role)
+            _verified_download(partial, size, digest)
             partial.replace(destination)
             set_state(f'model_hash_{destination.name}', digest)
             installed.append(destination)
@@ -2633,83 +2690,97 @@ def download_qwen3_asr_model(model_name: str = '1.7b-q8_0') -> bool:
         log_success(f"Qwen3-ASR model installed: {model_name}")
         return True
     except Exception as exc:
-        log_error(f"Failed to download Qwen3-ASR model {model_name}: {exc}")
-        for partial in partials:
-            partial.unlink(missing_ok=True)
+        log_error(f"Qwen3-ASR model {model_name} failed: {_download_problem(exc)}")
+        log_info(f"Retry with: hyprwhspr model download {model_name}")
         return False
+    finally:
+        for partial in partials:
+            _cleanup_model_partial(partial)
+
+
+def _cleanup_model_partial(partial: Path) -> None:
+    try:
+        partial.unlink(missing_ok=True)
+    except OSError as exc:
+        log_warning(f"Could not remove partial download {partial}: {exc}")
+
 
 VAD_MODEL_FILENAME = 'ggml-silero-v5.1.2.bin'
-VAD_MODEL_URL = f"https://huggingface.co/ggml-org/whisper-vad/resolve/main/{VAD_MODEL_FILENAME}"
+# Upstream LFS metadata from ggml-org/whisper-vad at this revision.
+VAD_MODEL_REVISION = '9ffd54a1e1ee413ddf265af9913beaf518d1639b'
+VAD_MODEL_METADATA = (885098, '29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf')
+VAD_MODEL_URL = (f"https://huggingface.co/ggml-org/whisper-vad/resolve/"
+                 f"{VAD_MODEL_REVISION}/{VAD_MODEL_FILENAME}")
+
+
+def check_vad_model_validity(path: Path) -> bool:
+    return _file_matches(path, *VAD_MODEL_METADATA)
 
 
 def download_vad_model() -> bool:
     """Download the Silero VAD model for whisper.cpp native VAD. Never raises."""
+    partial = None
     try:
         PYWHISPERCPP_MODELS_DIR.mkdir(parents=True, exist_ok=True)
         vad_file = PYWHISPERCPP_MODELS_DIR / VAD_MODEL_FILENAME
 
-        # ~2MB model; anything tiny is a failed/partial download
         if vad_file.exists():
-            if vad_file.stat().st_size > 500_000:
-                return True
+            log_info("Verifying model integrity…")
+        if check_vad_model_validity(vad_file):
+            return True
+        if vad_file.exists():
             log_warning("Existing VAD model appears invalid; re-downloading")
-            vad_file.unlink()
 
+        partial = vad_file.with_name(f'.{vad_file.name}.{uuid.uuid4().hex}.partial')
         log_info(f"Fetching {VAD_MODEL_URL}")
-        urllib.request.urlretrieve(VAD_MODEL_URL, vad_file)
-
-        if vad_file.stat().st_size <= 500_000:
-            log_error("Downloaded VAD model appears invalid")
-            vad_file.unlink()
-            return False
-
+        _stream_model(VAD_MODEL_URL, partial, VAD_MODEL_METADATA[0], 'VAD model')
+        _verified_download(partial, *VAD_MODEL_METADATA)
+        partial.replace(vad_file)
         log_success("Silero VAD model downloaded")
         return True
     except Exception as e:
-        log_error(f"Failed to download Silero VAD model: {e}")
+        log_error(f"Silero VAD model failed: {_download_problem(e)}")
+        log_info("It retries when the service restarts.")
         return False
+    finally:
+        if partial is not None:
+            _cleanup_model_partial(partial)
 
 
 def download_pywhispercpp_model(model_name: str = 'base') -> bool:
-    """Download pywhispercpp model with progress feedback"""
-    log_info(f"Downloading pywhispercpp model: {model_name}…")
-    
+    """Download, verify and atomically publish a pinned whisper.cpp model."""
+    try:
+        from .whisper_models import WHISPER_MODELS, WHISPER_MODEL_REVISION
+    except ImportError:
+        from whisper_models import WHISPER_MODELS, WHISPER_MODEL_REVISION
+    if model_name not in WHISPER_MODELS:
+        log_error(f"Unsupported whisper.cpp model: {model_name}")
+        return False
+    size, digest = WHISPER_MODELS[model_name]
+
     PYWHISPERCPP_MODELS_DIR.mkdir(parents=True, exist_ok=True)
     model_file = PYWHISPERCPP_MODELS_DIR / f'ggml-{model_name}.bin'
-    model_url = f"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{model_name}.bin"
-    
-    if check_model_validity(model_file):
-        log_success(f"pywhispercpp model present: {model_name}")
-        return True
-
     if model_file.exists():
+        log_info("Verifying model integrity…")
+        if check_model_validity(model_file):
+            log_success(f"pywhispercpp model present: {model_name}")
+            return True
         log_warning(f"Existing {model_name} model appears invalid; re-downloading")
-        model_file.unlink()
-    
+
+    # Unique per attempt so overlapping downloads never share or delete each other's file
+    partial = model_file.with_name(f'.{model_file.name}.{uuid.uuid4().hex}.partial')
+    remote_name = 'large-v3' if model_name == 'large' else model_name
+    model_url = (f"https://huggingface.co/ggerganov/whisper.cpp/resolve/"
+                 f"{WHISPER_MODEL_REVISION}/ggml-{remote_name}.bin")
+    log_info(f"Downloading pywhispercpp model: {model_name}…")
     log_info(f"Fetching {model_url}")
     try:
-        def show_progress(block_num, block_size, total_size):
-            """Callback to show download progress"""
-            if not OutputController.is_progress_enabled():
-                return
-            
-            downloaded = block_num * block_size
-            percent = min(100, (downloaded * 100) // total_size) if total_size > 0 else 0
-            size_mb = total_size / (1024 * 1024) if total_size > 0 else 0
-            downloaded_mb = downloaded / (1024 * 1024)
-            
-            # Show progress on same line
-            progress_msg = f"\r[INFO] Downloading: {downloaded_mb:.1f}/{size_mb:.1f} MB ({percent}%)"
-            OutputController.write(progress_msg, VerbosityLevel.NORMAL, flush=True)
-            
-            if downloaded >= total_size and total_size > 0:
-                OutputController.write("\n", VerbosityLevel.NORMAL, flush=True)  # New line when complete
-        
-        urllib.request.urlretrieve(model_url, model_file, reporthook=show_progress)
-        
-        # Store hash for future validation
-        model_hash = compute_file_hash(model_file)
-        set_state(f"model_hash_{model_file.name}", model_hash)
+        # Download beside the model and rename into place, so a service starting
+        # mid-download never loads a half-written file (whisper.cpp would segfault).
+        _stream_model(model_url, partial, size, 'Downloading')
+        _verified_download(partial, size, digest)
+        partial.replace(model_file)
+        set_state(f"model_hash_{model_file.name}", digest)
 
         # Recorded for every install flavour: cli/uninstall.py --purge selects
         # models purely by receipt kind, so an unrecorded model is never removed.
@@ -2724,11 +2795,15 @@ def download_pywhispercpp_model(model_name: str = 'base') -> bool:
         except ImportError as exc:
             log_warning(f'Model downloaded, but ownership could not be recorded: {exc}')
 
-        log_success(f"pywhispercpp model downloaded: {model_name}")
+        log_success(f"pywhispercpp model ready: {model_name}")
         return True
     except Exception as e:
-        log_error(f"Failed to download pywhispercpp model {model_name}: {e}")
+        log_error(f"Model {model_name} failed: {_download_problem(e)}")
+        log_info(f"Retry with: hyprwhspr model download {model_name}")
         return False
+    finally:
+        # Also runs on Ctrl+C; each attempt's staging name is unique, so nothing else reclaims it
+        _cleanup_model_partial(partial)
 
 
 _COHERE_DOWNLOAD_SCRIPT = r'''
