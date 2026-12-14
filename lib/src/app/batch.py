@@ -40,7 +40,28 @@ def _destination(config):
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 
-def keep_take(take, config):
+SAVED_TAKES_LIMIT = 20
+
+
+def _prune_saved(folder, saved, protect):
+    # Order by mtime like _retry_batch, so a failed retry counts as recent.
+    entries = []
+    for path in folder.glob('*.npz'):
+        try:
+            entries.append((path.lstat().st_mtime_ns, path))
+        except FileNotFoundError:
+            continue
+    entries.sort(reverse=True)
+    for _, path in entries[SAVED_TAKES_LIMIT:]:
+        if path != saved and path not in protect:
+            path.unlink(missing_ok=True)
+
+
+def keep_take(take, config, protect=()):
+    """Save ``take`` for `record retry`, keeping the newest saved takes.
+
+    ``protect`` names saved takes a retry is using; they are never pruned.
+    """
     folder = DATA_DIR / 'timed-out'
     folder.mkdir(parents=True, mode=0o700, exist_ok=True)
     if folder.is_symlink() or folder.stat().st_uid != os.getuid():
@@ -53,9 +74,14 @@ def keep_take(take, config):
                      destination=_destination(config))
             output.flush()
             os.fsync(output.fileno())
-            path.rename(folder / f'{time.time_ns()}-{path.name}.npz')
+            saved = folder / f'{time.time_ns()}-{path.name}.npz'
+            path.rename(saved)
         finally:
             path.unlink(missing_ok=True)
+    try:
+        _prune_saved(folder, saved, frozenset(protect))
+    except OSError as exc:
+        log(f'[WARN] Could not prune old timed-out recordings: {exc}')
 
 
 def read_take(path, config, generation):
@@ -73,6 +99,24 @@ def read_take(path, config, generation):
 
 class BatchMixin:
     _SLOW_SECONDS = 9
+    _HELD_KEY_POLL_SECONDS = 0.02
+
+    def _await_push_to_talk_release(self):
+        """Hold a queued paste while the push-to-talk key is down for a newer take.
+
+        Nothing sends the paste chord around a physically held key (Right Alt by
+        default), so the chord could reach the app or a compositor bind with that
+        modifier added. Returns False if the daemon shuts down while waiting.
+        """
+        if self.config.get_setting('recording_mode') != 'push_to_talk':
+            return True
+        while True:
+            with self._recording_lock:
+                if self._playback_shutdown:
+                    return False
+                if not (self.is_recording or self._recording_starting):
+                    return True
+            time.sleep(self._HELD_KEY_POLL_SECONDS)
 
     def _queue_batch(self, audio, released):
         take = Take(audio, self.audio_capture.sample_rate,
@@ -86,8 +130,9 @@ class BatchMixin:
                 if not busy and not self._playback_shutdown:
                     self._enqueue_locked(take)
                     return
+                protect = self._retries_in_use_locked()
             # A non-batch processor owns the backend during a mode transition.
-            keep_take(take, self.config)
+            keep_take(take, self.config, protect)
             if not self._playback_shutdown:
                 self._show_result_and_hide(False, detail='retry', generation=take.generation)
         except Exception:
@@ -116,6 +161,12 @@ class BatchMixin:
             timer.cancel()
             self._batch_queue.clear()
             raise
+
+    def _retries_in_use_locked(self):
+        """Saved takes that a queued or running retry still owns."""
+        takes = [take for take, _ in getattr(self, '_batch_queue', None) or ()]
+        takes.append(getattr(self, '_batch_inflight', None))
+        return frozenset(take.retry for take in takes if take is not None and take.retry)
 
     def _drain_batch(self):
         while True:
@@ -149,12 +200,13 @@ class BatchMixin:
             self._batch_inflight = None
         if active is not None:
             pending.appendleft((active, None))
+        protect = frozenset(take.retry for take, _ in pending if take.retry)
         for take, timer in pending:
             if timer is not None:
                 timer.cancel()
             if take.retry is None:
                 try:
-                    keep_take(take, self.config)
+                    keep_take(take, self.config, protect)
                     log('[BATCH] Saved interrupted dictation for manual retry')
                 except Exception as exc:
                     log(f'[ERROR] Cannot preserve interrupted audio: {exc}')

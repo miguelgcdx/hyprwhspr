@@ -539,8 +539,9 @@ class hyprwhsprApp(RecordingMixin, ShortcutsMixin, SilenceMixin, FeedbackMixin, 
             # paste fallback was used; no-op otherwise).
             cleanup_step("close text injector", lambda: call_optional('text_injector', 'close'))
 
-            # Save configuration
-            cleanup_step("save configuration", lambda: call_optional('config', 'save_config'))
+            # Never save configuration here. Every runtime change already saves
+            # itself, so this would only write the startup copy back over edits
+            # made by `hyprwhspr config`, `keyboard` or Settings before a restart.
 
             # Clear runtime state files so external consumers (tray, CLI)
             # don't see stale values after shutdown

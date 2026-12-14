@@ -162,6 +162,24 @@ exact prepared text without rerunning hooks, and never sends the auto-submit
 Enter. Continuous mode retains the latest segment, not the whole session.
 Dictation into an app with injection disabled is never retained.
 
+### Retry a timed-out REST dictation
+
+With the REST backend, a take whose request times out or loses its connection
+after upload is not sent again automatically, because the provider may already
+have billed it. Its audio is saved instead, as are takes still waiting when the
+service stops. Send it once more only when you ask:
+
+```bash
+hyprwhspr record retry   # Upload the oldest saved take once; copy its text
+```
+
+The text goes to the clipboard, not into the focused app. A successful retry
+deletes the saved take. A failed one keeps it and moves it behind the others.
+
+Saved takes live in `~/.local/share/hyprwhspr/timed-out/` (under
+`$XDG_DATA_HOME` when set), readable only by you. Only the newest 20 are kept.
+You can delete any of these files by hand.
+
 ### Sway focus and recovery
 
 The service finds Sway through `SWAYSOCK`. Setup imports it.

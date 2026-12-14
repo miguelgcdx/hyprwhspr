@@ -120,8 +120,10 @@ class _PostTranscriptionHookResult:
 
 @dataclass(frozen=True)
 class BatchTarget:
+    # Window identity only: terminals and agent UIs retitle a window while a
+    # request runs, so a title change is not a focus change.
     address: Optional[str]
-    title: Optional[str]
+    window_class: Optional[str]
     blocked: bool
 
 
@@ -1627,13 +1629,13 @@ except Exception:
                 self._stream = None
 
     def batch_target(self) -> Optional[BatchTarget]:
-        """Hyprland exposes a stable surface address and sometimes a tab title."""
+        """The focused Hyprland window, identified by its stable address and class."""
         if not os.environ.get('HYPRLAND_INSTANCE_SIGNATURE'):
             return None
         info = self._get_active_window_info() or {}
         _, rule = self._get_application_rule(info)
         blocked = isinstance(rule, dict) and rule.get('auto_paste') is False
-        return BatchTarget(info.get('address'), info.get('title'), blocked)
+        return BatchTarget(info.get('address'), info.get('class'), blocked)
 
     def copy_batch(self, text, context):
         with self._delivery_lock:

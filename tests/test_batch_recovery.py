@@ -1,24 +1,28 @@
 """FIFO to real HTTP to delivery, with fake microphone, desktop and provider."""
 
+import collections
 import http.server
 import json
 import os
-import socket
 import signal
-from pathlib import Path
+import socket
 import tempfile
 import threading
 import time
 import types
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
 import requests
 
+# These test modules put lib/ and lib/src/ on sys.path for the imports below.
 from tests import test_push_to_talk_lock as ptt
 from tests.test_rest_api_backend import Config, RestApiBackend
 from tests.test_suspend_resume_recovery import _import_main_isolated, patch_app_global
+
+# isort: split
 from cli import record
 from text_injector import TextInjector
 from whisper_manager import WhisperManager
@@ -70,8 +74,8 @@ class BatchRecoveryTests(unittest.TestCase):
         self.config = Config(transcription_backend='rest-api', recording_mode='push_to_talk',
                              rest_endpoint_url=f'http://127.0.0.1:{provider.server_port}/',
                              rest_fallback_endpoint_urls=[], rest_timeout=4)
-        self.config.get_hallucination_markers = lambda: []
-        self.config.get_word_overrides = lambda: {}
+        self.config.get_hallucination_markers = list
+        self.config.get_word_overrides = dict
         self.config.get_filter_filler_words = lambda: False
         for key, value in [('DATA_DIR', self.root), ('VISUALIZER_STATE_FILE', self.root / 'state')]:
             patcher = patch_app_global(self.main.hyprwhsprApp, key, value)
@@ -151,20 +155,104 @@ class BatchRecoveryTests(unittest.TestCase):
         self.assertEqual([c.args[0] for c in app.text_injector._inject_via_clipboard_and_hotkey.call_args_list],
                          ['take 1', 'take 2'])
 
+    def test_reply_during_next_push_to_talk_hold_pastes_after_release_in_order(self):
+        app = self.app
+        paste = app.text_injector._inject_via_clipboard_and_hotkey
+        self.send('start:es\nrelease\n')
+        self.assertTrue(self.entered.wait(3))
+        self.send('start:fr\n')  # the push-to-talk key is down for take 2
+        self.wait(lambda: app.is_recording)
+        self.release.set()  # take 1's reply arrives while the key is held
+        self.wait(lambda: app._batch_inflight is None)
+        time.sleep(.2)
+        paste.assert_not_called()
+        self.send('release\n')
+        self.wait(lambda: not app.is_processing)
+        self.assertEqual([c.args[0] for c in paste.call_args_list], ['take 1', 'take 2'])
+
+    def test_shutdown_during_held_key_copies_the_paid_transcript(self):
+        app = self.app
+        self.send('start\nrelease\n')
+        self.assertTrue(self.entered.wait(3))
+        self.send('start\n')
+        self.wait(lambda: app.is_recording)
+        self.release.set()
+        self.wait(lambda: app._batch_inflight is None)
+        app._playback_shutdown = True
+        self.wait(lambda: not app.is_processing)
+        app.text_injector._copy_text_to_clipboard.assert_called_once_with('take 1')
+        app.text_injector._inject_via_clipboard_and_hotkey.assert_not_called()
+        self.assertEqual(len(self.requests), 1)
+
+    def test_toggle_mode_pastes_while_the_next_take_records(self):
+        self.config.settings['recording_mode'] = 'toggle'
+        app = self.app
+        self.send('start\nstop\n')
+        self.assertTrue(self.entered.wait(3))
+        self.send('start\n')
+        self.wait(lambda: app.is_recording)
+        self.release.set()
+        self.wait(lambda: app.text_injector._inject_via_clipboard_and_hotkey.called)
+        self.assertTrue(app.is_recording)
+        self.send('stop\n')
+        self.wait(lambda: not app.is_processing)
+
     def test_service_termination_uses_cleanup_path(self):
         daemon = mock.Mock()
         def terminate():
             handler = register.call_args.args[1]
             handler(signal.SIGTERM, None)
         daemon.run.side_effect = terminate
-        with mock.patch.object(self.main, '_acquire_lock_file', return_value=(True, '')), \
-             mock.patch.object(self.main, '_is_hyprwhspr_running', return_value=(False, None)), \
-             mock.patch.object(self.main, '_release_lock_file'), \
-             mock.patch.object(self.main, 'hyprwhsprApp', return_value=daemon), \
+        # main() is a module function: patch the namespace it reads.
+        with mock.patch.dict(self.main.main.__globals__, {
+                 '_acquire_lock_file': mock.Mock(return_value=(True, '')),
+                 '_is_hyprwhspr_running': mock.Mock(return_value=(False, None)),
+                 '_release_lock_file': mock.Mock(),
+                 'hyprwhsprApp': mock.Mock(return_value=daemon)}), \
              mock.patch.object(signal, 'signal') as register:
             self.main.main()
         register.assert_called_once_with(signal.SIGTERM, signal.default_int_handler)
         daemon._cleanup.assert_called_once_with()
+
+    def test_sigterm_saves_pending_takes_and_keeps_config_edited_after_startup(self):
+        import config_manager
+        import managed_install
+        folder = self.root / 'config'
+        folder.mkdir()
+        path = folder / 'config.json'
+        path.write_text(json.dumps({'language': 'es'}))
+        with mock.patch.object(config_manager, 'CONFIG_DIR', folder), \
+             mock.patch.object(config_manager, 'CONFIG_FILE', path):
+            startup = config_manager.ConfigManager(verbose=False)
+        self.send('start:es\nstop\n')
+        self.assertTrue(self.entered.wait(3))
+        self.send('start:fr\nstop\n')
+        self.wait(lambda: len(self.app._batch_queue) == 1)
+        # Settings edits config.json, then runs `systemctl --user restart`.
+        edited = {'language': 'de', 'rest_timeout': 9}
+        path.write_text(json.dumps(edited))
+        app = self.app
+        app.config = startup
+        app._longform = mock.Mock()
+        app._reset_stale_state = mock.Mock()
+
+        def run():
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(5)
+            self.fail('SIGTERM did not stop the daemon')
+        app.run = run
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        with mock.patch.dict(self.main.main.__globals__, {
+                 '_acquire_lock_file': mock.Mock(return_value=(True, '')),
+                 '_is_hyprwhspr_running': mock.Mock(return_value=(False, None)),
+                 '_release_lock_file': mock.Mock(),
+                 'hyprwhsprApp': mock.Mock(return_value=app)}), \
+             mock.patch.object(managed_install, 'record_ownership'):
+            self.main.main()
+        self.assertTrue(app._playback_shutdown)  # the real _cleanup ran
+        self.assertEqual(json.loads(path.read_text()), edited)
+        self.assertEqual(len(list((self.root / 'timed-out').glob('*.npz'))), 2)
+        self.assertEqual(len(self.requests), 1)
 
     def test_shutdown_preserves_inflight_and_queued_takes_once(self):
         self.send('start:es\nstop\n')
@@ -178,11 +266,37 @@ class BatchRecoveryTests(unittest.TestCase):
         self.app._preserve_pending_batches()
         paths = sorted((self.root / 'timed-out').glob('*.npz'))
         self.assertEqual(len(paths), 2)
-        for path, language in zip(paths, ('es', 'fr')):
+        for path, language in zip(paths, ('es', 'fr'), strict=True):
             with np.load(path, allow_pickle=False) as data:
                 self.assertEqual(data['language'].item(), language)
         self.assertEqual(len(self.requests), 1)
         self.app.text_injector._inject_via_clipboard_and_hotkey.assert_not_called()
+
+    def test_saved_takes_rotate_without_losing_the_new_or_retried_take(self):
+        # The isolated import keeps the batch module only through its functions.
+        batch = types.SimpleNamespace(**type(self.app)._preserve_pending_batches.__globals__)
+        folder = self.root / 'timed-out'
+        folder.mkdir(mode=0o700)
+        # Future mtimes make the take being saved the oldest file in the folder.
+        future = time.time_ns() + 10**12
+        old = []
+        for index in range(batch.SAVED_TAKES_LIMIT + 3):
+            path = folder / f'{index:02}.npz'
+            path.write_bytes(b'saved')
+            os.utime(path, ns=(future + index, future + index))
+            old.append(path)
+        audio = np.ones(160, dtype=np.float32)
+        retry = batch.Take(audio, 16000, 'es', None, 0, 0, None, retry=old[0])
+        self.app._batch_queue = collections.deque([(retry, None)])
+        self.app._batch_inflight = batch.Take(audio, 16000, 'fr', None, 0, 0, None)
+        self.app._preserve_pending_batches()
+        remaining = set(folder.glob('*.npz'))
+        new, = remaining - set(old)
+        with np.load(new, allow_pickle=False) as saved:
+            self.assertEqual(saved['language'].item(), 'fr')
+        self.assertIn(old[0], remaining)  # the retry still owns it
+        self.assertEqual(remaining - {new, old[0]}, set(old[3:]))  # newest 20
+        self.assertEqual(self.requests, [])
 
     def test_busy_non_batch_processor_preserves_the_new_take(self):
         self.app.is_processing = True
@@ -194,7 +308,7 @@ class BatchRecoveryTests(unittest.TestCase):
         self.config.settings['rest_timeout'] = .2
         for count in (1, 2):
             self.send('start\nstop\n')
-            self.wait(lambda: len(self.requests) == count and not self.app.is_processing)
+            self.wait(lambda count=count: len(self.requests) == count and not self.app.is_processing)
         folder = self.root / 'timed-out'
         first, second = sorted(folder.glob('*.npz'))
         corrupt = folder / 'broken.npz'
@@ -225,11 +339,24 @@ class BatchRecoveryTests(unittest.TestCase):
         with mock.patch.dict(os.environ, HYPRLAND_INSTANCE_SIGNATURE='fixture'):
             self.send('start\nstop\n')
             self.assertTrue(self.entered.wait(3))
-            self.app.text_injector._get_active_window_info.return_value['title'] = 'different'
+            self.app.text_injector._get_active_window_info.return_value['address'] = 'b'
             self.release.set()
             self.wait(lambda: not self.app.is_processing)
             self.app.text_injector._inject_via_clipboard_and_hotkey.assert_not_called()
             self.app.text_injector._copy_text_to_clipboard.assert_called_once_with('take 1')
+
+    def test_retitled_window_still_receives_the_paste(self):
+        # Terminals and agent UIs retitle their window while the request runs.
+        window = self.app.text_injector._get_active_window_info.return_value
+        window['class'] = 'kitty'
+        with mock.patch.dict(os.environ, HYPRLAND_INSTANCE_SIGNATURE='fixture'):
+            self.send('start\nstop\n')
+            self.assertTrue(self.entered.wait(3))
+            window['title'] = 'agent is working'
+            self.release.set()
+            self.wait(lambda: not self.app.is_processing)
+        self.app.text_injector._inject_via_clipboard_and_hotkey.assert_called_once_with('take 1', retain=True)
+        self.app.text_injector._copy_text_to_clipboard.assert_not_called()
 
     def test_retry_rejects_incompatible_mode_backend_or_directory(self):
         for mode in ('long_form', 'continuous'):

@@ -924,7 +924,7 @@ class RecordingMixin(BatchMixin):
                             with self._recording_lock:
                                 if self._batch_inflight is not take:
                                     return
-                                keep_take(take, self.config)
+                                keep_take(take, self.config, self._retries_in_use_locked())
                                 self._batch_inflight = None
                         except Exception as exc:
                             log(f'[ERROR] Cannot preserve timed-out audio: {exc}')
@@ -975,6 +975,9 @@ class RecordingMixin(BatchMixin):
                     self._notify_capture(text, final=True, context=context, batch=True)
                     capture = False
                     outcome = InjectionOutcome.CAPTURED
+                elif take and not retry and not self._await_push_to_talk_release():
+                    # Shutting down: never lose a paid transcript, never press keys.
+                    outcome = self.text_injector.copy_batch(text, context)
                 elif take:
                     outcome = self._inject_text(text, context=context, take=take)
                     if retry and outcome == InjectionOutcome.CLIPBOARD:

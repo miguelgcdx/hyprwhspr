@@ -155,7 +155,7 @@ updates and recovery, or the [Nix guide](docs/integrations/NIX.md) for Nix updat
 - `hyprwhspr install repair [--python PATH]` - Repair a managed installation
 - `hyprwhspr config` - Manage configuration (`show` / `show --all` / `edit` / `secondary-shortcut`)
 - `hyprwhspr model` - Manage models (`download` / `list` / `status` / `unload` / `reload`)
-- `hyprwhspr record` - External hotkey control (`start` / `stop` / `toggle` / `cancel` / `capture` / `status` / `copy-last` / `paste-last` / `clear-last`)
+- `hyprwhspr record` - External hotkey control (`start` / `stop` / `toggle` / `cancel` / `capture` / `status` / `copy-last` / `paste-last` / `clear-last` / `retry`)
 - `hyprwhspr transcribe INPUT` - Transcribe a WAV or MP3 file to stdout (use `-o PATH` to write a file)
 - `hyprwhspr status` - Overall status check
 - `hyprwhspr validate` - Validate installation
