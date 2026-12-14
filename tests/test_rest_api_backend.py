@@ -851,6 +851,18 @@ class RestApiConnectionTests(unittest.TestCase):
         self.assertIs(transport.calls[0][0], transport.calls[1][0])
         self.assertFalse(transport.sessions[0].closed.is_set())
 
+    def test_connection_idle_past_limit_is_replaced_before_sending(self):
+        # Routers drop idle keep-alive sockets silently; the next upload would
+        # stall until the timeout, so an idle pooled connection is not reused.
+        transport = FakeTransport(response(), response())
+        backend = self.backend(transport)
+        self.assertEqual(self.transcribe(backend)[0], "hello")
+        backend._pooled.idle_since -= 1000
+        self.assertEqual(self.transcribe(backend)[0], "hello")
+        self.assertEqual(len(transport.sessions), 2)
+        self.assertTrue(transport.sessions[0].closed.is_set())
+        self.assertIs(transport.calls[1][0], transport.sessions[1])
+
     def test_stale_pooled_connection_is_retried_once_on_fresh_connection(self):
         transport = FakeTransport(response(), requests.ConnectionError("reset"), response())
         backend = self.backend(transport)

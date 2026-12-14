@@ -117,6 +117,10 @@ def _post_with_diagnostics(session, url, request, label):
         raise
 
 
+# Seconds a pooled keep-alive connection may sit idle before it is replaced.
+POOL_IDLE_LIMIT = 45
+
+
 class _Connection:
     """A requests session and whether it has already served a request.
 
@@ -127,6 +131,7 @@ class _Connection:
     def __init__(self, session):
         self.session = session
         self.warm = False
+        self.idle_since = None
 
     def close(self):
         try:
@@ -356,14 +361,25 @@ class RestApiBackend(TranscriptionBackend):
         return self._requests_client().Session()
 
     def _checkout(self):
-        """The pooled connection, or a fresh one; the caller owns it until _checkin."""
+        """The pooled connection, or a fresh one; the caller owns it until _checkin.
+
+        Home routers and NATs silently drop idle connections after a few
+        minutes. Sending into such a socket stalls until the request timeout,
+        so a pooled connection idle longer than POOL_IDLE_LIMIT is replaced;
+        a fresh TLS handshake costs far less than a lost take.
+        """
         connection, self._pooled = self._pooled, None
+        if connection is not None and connection.idle_since is not None \
+                and time.monotonic() - connection.idle_since > POOL_IDLE_LIMIT:
+            connection.close()
+            connection = None
         return connection or _Connection(self._new_session())
 
     def _checkin(self, connection):
         """Make ``connection`` the pool for the next take, closing any it replaces."""
         if self._pooled is not None and self._pooled is not connection:
             self._pooled.close()
+        connection.idle_since = time.monotonic()
         self._pooled = connection
 
     def _post(self, connection, url, request, *, label, retry_stale=True):
