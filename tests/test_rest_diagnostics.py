@@ -1,11 +1,15 @@
 """Exercise the failure log at the real HTTP boundary using only loopback."""
 import socket
+import sys
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from unittest.mock import patch
 
-from tests.test_rest_api_backend import requests
+import requests
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib" / "src"))
 from backends.rest_api_backend import _post_with_diagnostics
 
 
@@ -23,16 +27,34 @@ class FailureHandler(BaseHTTPRequestHandler):
 
 
 class TransportLogTests(unittest.TestCase):
-    def check_failure(self, port, path, phase):
+    def check_failure(self, port, path, phase, scheme="http"):
         with requests.Session() as session, patch('backends.rest_api_backend.log') as emit:
             session.trust_env = False
             with self.assertRaises(requests.RequestException):
-                _post_with_diagnostics(session, f'http://127.0.0.1:{port}/{path}?private-token',
-                                       {'data': b'private-audio', 'timeout': 2})
+                _post_with_diagnostics(session, f'{scheme}://127.0.0.1:{port}/{path}?private-token',
+                                       {'data': b'private-audio', 'timeout': 2}, 'primary')
         line = emit.call_args.args[0]
         self.assertIn(f'phase={phase} ', line)
+        self.assertIn('attempt=primary', line)
         self.assertIn('elapsed=', line)
         self.assertNotIn('private', line)
+
+    def test_dns_failure(self):
+        with patch('socket._socket.getaddrinfo', side_effect=socket.gaierror('private-message')):
+            self.check_failure(80, '', 'dns')
+
+    def test_tls_failure(self):
+        def close_on_connect(listener):
+            client, _ = listener.accept()
+            client.close()
+
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1', 0))
+            listener.listen()
+            worker = threading.Thread(target=close_on_connect, args=(listener,), daemon=True)
+            worker.start()
+            self.check_failure(listener.getsockname()[1], '', 'tls', scheme='https')
+            worker.join(2)
 
     def test_send_failure(self):
         sendall = socket.socket.sendall

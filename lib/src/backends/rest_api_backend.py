@@ -90,7 +90,7 @@ _TRANSPORT_PHASES = {
 }
 
 
-def _post_with_diagnostics(session, url, request):
+def _post_with_diagnostics(session, url, request, label):
     started = time.monotonic()
     try:
         return session.post(url, **request)
@@ -110,7 +110,7 @@ def _post_with_diagnostics(session, url, request):
                 trace = trace.tb_next
             error = error.__cause__ or error.__context__
         # Log types only: exception messages may contain URLs and credentials.
-        log(f'[REST] POST failed phase={phase} elapsed={time.monotonic() - started:.3f}s '
+        log(f'[REST] POST failed attempt={label} phase={phase} elapsed={time.monotonic() - started:.3f}s '
             f'errors={" <- ".join(errors)}')
         raise
 
@@ -364,7 +364,7 @@ class RestApiBackend(TranscriptionBackend):
             self._pooled.close()
         self._pooled = connection
 
-    def _post(self, connection, url, request, *, retry_stale=True):
+    def _post(self, connection, url, request, *, label, retry_stale=True):
         """POST once, retrying once on a fresh connection if a pooled one was stale.
 
         A server may close an idle keep-alive connection just as it is reused;
@@ -373,7 +373,7 @@ class RestApiBackend(TranscriptionBackend):
         """
         requests = self._requests_client()
         try:
-            response = _post_with_diagnostics(connection.session, url, request)
+            response = _post_with_diagnostics(connection.session, url, request, label)
         except requests.exceptions.ConnectTimeout:
             raise
         except requests.exceptions.ConnectionError as exc:
@@ -387,13 +387,14 @@ class RestApiBackend(TranscriptionBackend):
                 'retrying once on a fresh connection')
             connection.warm = False
             connection.close()
-            response = _post_with_diagnostics(connection.session, url, request)
+            response = _post_with_diagnostics(connection.session, url, request, f'{label}-stale-retry')
         connection.warm = True
         return response
 
     def _run_attempt(self, attempt, url, request, results, retry_stale):
         try:
-            attempt.response = self._post(attempt.connection, url, request, retry_stale=retry_stale)
+            attempt.response = self._post(attempt.connection, url, request, label=attempt.label,
+                                          retry_stale=retry_stale)
         except Exception as exc:
             attempt.error = exc
         with attempt.lock:
@@ -411,7 +412,7 @@ class RestApiBackend(TranscriptionBackend):
                          name=f'rest-{label}', daemon=True).start()
         return attempt
 
-    def _send(self, url, request, hedge, *, retry_stale=True):
+    def _send(self, url, request, hedge, *, label, retry_stale=True):
         """POST ``request`` to ``url``; return the response or raise like requests.post.
 
         ``hedge['delay']`` is the seconds to wait before sending one duplicate
@@ -425,12 +426,12 @@ class RestApiBackend(TranscriptionBackend):
         if delay is None or (isinstance(timeout, (int, float)) and delay >= timeout):
             connection = self._checkout()
             try:
-                return self._post(connection, url, request, retry_stale=retry_stale)
+                return self._post(connection, url, request, label=label, retry_stale=retry_stale)
             finally:
                 self._checkin(connection)
 
         results = queue.Queue()
-        primary = self._start_attempt('primary', self._checkout(), url, request, results, retry_stale)
+        primary = self._start_attempt(label, self._checkout(), url, request, results, retry_stale)
         try:
             first = results.get(timeout=delay)
         except queue.Empty:
@@ -448,7 +449,7 @@ class RestApiBackend(TranscriptionBackend):
             # Keep the take inside the configured timeout, give or take one second.
             hedge_request['timeout'] = max(1.0, timeout - elapsed)
         log(f'[REST] Hedged request sent after {elapsed:.2f}s (no response yet)')
-        duplicate = self._start_attempt('hedge', _Connection(self._new_session()), url,
+        duplicate = self._start_attempt('hedge' if label == 'primary' else f'{label}-hedge', _Connection(self._new_session()), url,
                                         hedge_request, results, retry_stale)
 
         finished = []
@@ -673,9 +674,10 @@ class RestApiBackend(TranscriptionBackend):
                         # fallback, or redirect that could replay the body.
                         request['allow_redirects'] = False
                         with self._new_session() as session:
-                            response = _post_with_diagnostics(session, request_url, request)
+                            response = _post_with_diagnostics(session, request_url, request, 'manual-retry')
                     else:
                         response = self._send(request_url, request, hedge,
+                                              label=f'fallback-{index}' if index else 'primary',
                                               retry_stale=not recover_timeout)
                     response_time = time.time() - start_time
                     log(f'[REST] Response received in {response_time:.2f}s (status: {response.status_code})')
