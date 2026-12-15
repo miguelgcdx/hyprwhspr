@@ -63,8 +63,54 @@ def hedge_delay_for(audio_seconds):
     """Seconds to wait for a response before sending the hedged duplicate."""
     return max(HEDGE_MIN_DELAY, HEDGE_BASE_DELAY + HEDGE_DELAY_PER_AUDIO_SECOND * audio_seconds)
 
-from .base import TranscriptionBackend
 
+# Scribe v3 sometimes gets stuck emitting one word for most of a take (seen
+# 2026-12-15: "Delegate" ~400 times in 40 s of speech that never said it). Real
+# dictation does not repeat a phrase of up to four words six times in a row.
+LOOP_MIN_REPEATS = 6
+LOOP_MAX_PHRASE_WORDS = 4
+LOOP_RETRY_TEMPERATURE = 0.4
+
+
+def _loop_key(word):
+    return re.sub(r'\W+', '', word.lower()) or word
+
+
+def collapse_repetition_loops(text):
+    """Return (text, runs): each phrase repeated LOOP_MIN_REPEATS+ times in a row kept once.
+
+    Text without a loop is returned unchanged, whitespace included.
+    """
+    words = (text or '').split()
+    keys = [_loop_key(word) for word in words]
+    kept, runs, i = [], 0, 0
+    while i < len(words):
+        loop = _loop_at(keys, i)
+        if loop:
+            size, repeats = loop
+            kept.extend(words[i:i + size])
+            i += size * repeats
+            runs += 1
+        else:
+            kept.append(words[i])
+            i += 1
+    return (' '.join(kept), runs) if runs else (text, 0)
+
+
+def _loop_at(keys, start):
+    """(phrase size, repeats) of the shortest phrase looping from ``start``, else None."""
+    for size in range(1, LOOP_MAX_PHRASE_WORDS + 1):
+        phrase = keys[start:start + size]
+        if len(phrase) < size:
+            return None
+        repeats = 1
+        while keys[start + repeats * size:start + (repeats + 1) * size] == phrase:
+            repeats += 1
+        if repeats >= LOOP_MIN_REPEATS:
+            return size, repeats
+    return None
+
+from .base import TranscriptionBackend
 
 _URL_RE = re.compile(r'[A-Za-z][A-Za-z0-9+.-]*://[^\s\'"<>()]+')
 # urllib3 names the request target alone: "... with url: /path?query".
@@ -537,6 +583,36 @@ class RestApiBackend(TranscriptionBackend):
         Returns:
             Transcribed text string
         """
+        text = self._transcribe_request(audio_data, sample_rate, language_override,
+                                        recover_timeout=recover_timeout, manual_retry=manual_retry)
+        cleaned, loops = collapse_repetition_loops(text)
+        if not loops:
+            return text
+        log(f'WARNING: [REST] Transcript stuck in a repetition loop ({loops} run(s), '
+            f'{len(text)} chars)')
+        provider_id = self.config.get_setting('rest_api_provider')
+        # A looping decoder usually escapes with some sampling randomness. One
+        # extra billed request, only for a transcript that is already unusable.
+        if not manual_retry and self._provider_request_format(provider_id) != 'assemblyai-dictation':
+            log(f'[REST] Retrying once with temperature={LOOP_RETRY_TEMPERATURE}')
+            retry = self._transcribe_request(audio_data, sample_rate, language_override,
+                                             extra_fields={'temperature': LOOP_RETRY_TEMPERATURE})
+            retry_cleaned, retry_loops = collapse_repetition_loops(retry)
+            if retry and not retry_loops:
+                log(f'[REST] Retry returned a clean transcript ({len(retry)} chars)')
+                return retry
+            if retry and len(retry_cleaned) > len(cleaned):
+                cleaned = retry_cleaned
+        log(f'[REST] Delivering the transcript with repeated runs collapsed ({len(cleaned)} chars)')
+        return cleaned
+
+    def _transcribe_request(self, audio_data: np.ndarray, sample_rate: int = 16000,
+                            language_override: str | None = None, *,
+                            recover_timeout=False, manual_retry=False, extra_fields=None) -> str:
+        """Send one take to the endpoint chain and return its transcript.
+
+        ``extra_fields`` are added to the form body last, overriding rest_body.
+        """
         requests = self._requests_client()
         try:
             # Tracks the endpoint being attempted so outer failure handlers can
@@ -663,6 +739,8 @@ class RestApiBackend(TranscriptionBackend):
                     whisper_prompt, _ = self.resolve_whisper_prompt(language)
                     if whisper_prompt:
                         data['prompt'] = whisper_prompt
+                if extra_fields:
+                    data.update(extra_fields)
 
             # Log request parameters for debugging
             if data:

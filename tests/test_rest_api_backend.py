@@ -21,7 +21,7 @@ import requests
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib" / "src"))
 
-from backends.rest_api_backend import RestApiBackend, hedge_delay_for  # noqa: E402
+from backends.rest_api_backend import RestApiBackend, collapse_repetition_loops, hedge_delay_for  # noqa: E402
 
 PRIMARY = "https://primary.test/v1/audio/transcriptions"
 FALLBACK = "https://fallback.test/v1/audio/transcriptions"
@@ -707,6 +707,73 @@ class EndpointHelperTests(unittest.TestCase):
         fake._current_backend_name.return_value = "rest-api"
         self.assertEqual(WhisperManager.get_backend_info(fake),
                          "REST API (https://primary.test/v1, +2 fallbacks)")
+
+
+LOOPED = ("Check these two tweets. I want a conclusion which " + "Delegate " * 120
+          + "Check on X all this information.")
+
+
+class RepetitionLoopTests(unittest.TestCase):
+    """A transcript stuck repeating one phrase is retried once, then collapsed."""
+
+    def backend(self, **settings):
+        backend = RestApiBackend(Manager(Config(rest_fallback_endpoint_urls=[], **settings)))
+        backend._requests = requests
+        backend._numpy_to_wav_bytes = mock.Mock(return_value=b"wav-bytes")
+        return backend
+
+    def run_take(self, backend, *replies, **kwargs):
+        with mock.patch.object(requests.Session, "post",
+                               side_effect=[response(payload={"text": text}) for text in replies]) as post:
+            text = backend.transcribe(np.zeros(160, dtype=np.float32), **kwargs)
+        return text, [call.kwargs["data"] for call in post.call_args_list]
+
+    def test_collapse_keeps_normal_speech_untouched(self):
+        for text in ("no no no no no, really", "very  very very good\nthanks", "a b a b a b a b a b", ""):
+            self.assertEqual(collapse_repetition_loops(text), (text, 0))
+
+    def test_collapse_keeps_one_copy_of_each_looping_phrase(self):
+        expected = "Check these two tweets. I want a conclusion which Delegate Check on X all this information."
+        self.assertEqual(collapse_repetition_loops(LOOPED), (expected, 1))
+        self.assertEqual(collapse_repetition_loops("go " + "to the shop, " * 7 + "now"),
+                         ("go to the shop, now", 1))
+        self.assertEqual(collapse_repetition_loops("Delegate, delegate. DELEGATE " * 3), ("Delegate,", 1))
+
+    def test_clean_transcript_makes_one_request(self):
+        text, sent = self.run_take(self.backend(), "hello there")
+        self.assertEqual(text, "hello there")
+        self.assertEqual(len(sent), 1)
+        self.assertNotIn("temperature", sent[0])
+
+    def test_looping_transcript_is_retried_with_temperature(self):
+        text, sent = self.run_take(self.backend(rest_body={"model_id": "scribe_v3"}), LOOPED, "the real words")
+        self.assertEqual(text, "the real words")
+        self.assertEqual([data.get("temperature") for data in sent], [None, 0.4])
+        self.assertEqual(sent[1]["model_id"], "scribe_v3")
+
+    def test_retry_that_loops_again_delivers_the_collapsed_text(self):
+        text, sent = self.run_take(self.backend(), LOOPED, LOOPED)
+        self.assertEqual(len(sent), 2)
+        self.assertNotIn("Delegate Delegate", text)
+        self.assertTrue(text.endswith("Check on X all this information."))
+
+    def test_failed_retry_delivers_the_collapsed_text(self):
+        backend = self.backend()
+        with mock.patch.object(requests.Session, "post", side_effect=[
+                response(payload={"text": LOOPED}), requests.exceptions.ConnectionError("reset")]):
+            text = backend.transcribe(np.zeros(160, dtype=np.float32))
+        self.assertEqual(text, collapse_repetition_loops(LOOPED)[0])
+
+    def test_manual_retry_never_sends_a_second_request(self):
+        backend = self.backend()
+        with (mock.patch.object(RestApiBackend, "_new_session") as new_session,
+              mock.patch("backends.rest_api_backend._post_with_diagnostics",
+                         return_value=response(payload={"text": LOOPED})) as post):
+            text = backend.transcribe(np.zeros(160, dtype=np.float32), manual_retry=True)
+        session = new_session.return_value.__enter__.return_value
+        self.assertEqual(post.call_count, 1)
+        self.assertIs(post.call_args.args[0], session)
+        self.assertEqual(text, collapse_repetition_loops(LOOPED)[0])
 
 
 class RestApiUploadRateTests(unittest.TestCase):
