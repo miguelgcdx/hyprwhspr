@@ -1646,14 +1646,15 @@ except Exception:
                 return InjectionOutcome.CLIPBOARD
             return InjectionOutcome.FAILED
 
-    def inject_text(self, text: str, *, context=None, target=None) -> InjectionOutcome:
+    def inject_text(self, text: str, *, context=None, target=None, audio_seconds=None) -> InjectionOutcome:
         """Prepare, retain and deliver one dictation at a time."""
         if self.stream_busy():
             return InjectionOutcome.FAILED
         with self._delivery_lock:
             if self.stream_busy():
                 return InjectionOutcome.FAILED
-            return self._prepare_and_inject_text(text, context=context, target=target)
+            return self._prepare_and_inject_text(
+                text, context=context, target=target, audio_seconds=audio_seconds)
 
     def inject_stream_chunk(self, session: _StreamSession, text: str, final: bool = False) -> InjectionOutcome:
         """Deliver one chunk of a dictation typed while recording.
@@ -1883,7 +1884,8 @@ except Exception:
         finally:
             self._delivery_lock.release()
 
-    def _prepare_and_inject_text(self, text: str, *, context=None, target=None) -> InjectionOutcome:
+    def _prepare_and_inject_text(self, text: str, *, context=None, target=None,
+                                 audio_seconds=None) -> InjectionOutcome:
         """
         Inject text into the currently focused application
 
@@ -1905,7 +1907,7 @@ except Exception:
         if not processed_text:
             log("No text to inject (empty after preprocessing)")
             return InjectionOutcome.SKIPPED
-        hook_result = self._run_post_transcription_hook(processed_text)
+        hook_result = self._run_post_transcription_hook(processed_text, audio_seconds)
         if hook_result.outcome == _PostTranscriptionHookOutcome.CONSUME:
             return InjectionOutcome.CONSUMED
         processed_text = hook_result.text
@@ -1968,13 +1970,14 @@ except Exception:
         return preprocess_text(text, self.config_manager, context=context,
                                continuation=continuation)
 
-    def _run_post_transcription_hook(self, text: str) -> _PostTranscriptionHookResult:
+    def _run_post_transcription_hook(self, text: str, audio_seconds: Optional[float] = None) -> _PostTranscriptionHookResult:
         """Run the user's post_transcription_hook shell command.
 
         Stdin = text; non-empty stdout replaces it (empty stdout preserves it).
         Exit code 77 consumes the transcription without pasting it. Other errors
         preserve the original text — a broken hook must never eat a dictation.
-        Env: HYPRWHSPR_MODEL, HYPRWHSPR_BACKEND. Configurable timeout (default 5s).
+        Env: HYPRWHSPR_MODEL, HYPRWHSPR_BACKEND, and HYPRWHSPR_AUDIO_SECONDS when the
+        recording length is known. Configurable timeout (default 5s).
         """
         preserve = _PostTranscriptionHookResult(_PostTranscriptionHookOutcome.PRESERVE, text)
         if not (self.config_manager and text):
@@ -1991,6 +1994,9 @@ except Exception:
         env = os.environ.copy()
         env['HYPRWHSPR_MODEL'] = str(self.config_manager.get_setting('model', '') or '')
         env['HYPRWHSPR_BACKEND'] = str(self.config_manager.get_setting('transcription_backend', '') or '')
+        env.pop('HYPRWHSPR_AUDIO_SECONDS', None)
+        if audio_seconds:
+            env['HYPRWHSPR_AUDIO_SECONDS'] = f'{audio_seconds:.3f}'
 
         # shell=True is deliberate: the command is user-authored config, same trust
         # level as the rest of config.json, and users rely on pipes/redirects/chains.

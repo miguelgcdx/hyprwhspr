@@ -155,6 +155,20 @@ class BatchRecoveryTests(unittest.TestCase):
         self.assertEqual([c.args[0] for c in app.text_injector._inject_via_clipboard_and_hotkey.call_args_list],
                          ['take 1', 'take 2'])
 
+    def test_hook_receives_the_recording_length(self):
+        seen = self.root / 'seconds'
+        self.config.settings['post_transcription_hook'] = f'printf %s "$HYPRWHSPR_AUDIO_SECONDS" > {seen}'
+        app = self.app
+        app.audio_capture.sample_rate = 16000
+        self.release.set()
+        self.send('start\nrelease\n')
+        self.wait(lambda: app.text_injector._inject_via_clipboard_and_hotkey.called)
+        self.assertEqual(seen.read_text(), '0.500')
+
+        with mock.patch.dict(os.environ, {'HYPRWHSPR_AUDIO_SECONDS': '9'}):
+            app.text_injector.inject_text('length unknown')
+        self.assertEqual(seen.read_text(), '')
+
     def test_reply_during_next_push_to_talk_hold_pastes_after_release_in_order(self):
         app = self.app
         paste = app.text_injector._inject_via_clipboard_and_hotkey

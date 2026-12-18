@@ -239,6 +239,7 @@ Two environment variables are exported to the hook:
 
 - `HYPRWHSPR_MODEL` — the active whisper model
 - `HYPRWHSPR_BACKEND` — the active transcription backend
+- `HYPRWHSPR_AUDIO_SECONDS` — recording length in seconds, set for `rest-api` dictations only
 
 The hook runs under a 5-second timeout by default. Set `post_transcription_hook_timeout` to a positive number of seconds for slower transforms, such as local LLM cleanup:
 

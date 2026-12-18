@@ -1067,6 +1067,8 @@ class RecordingMixin(BatchMixin):
                 outcome = self.text_injector.copy_batch(text, context)
             else:
                 options = {'target': take.target} if take and take.target else {}
+                if take:
+                    options['audio_seconds'] = len(take.audio) / take.rate
                 outcome = self.text_injector.inject_text(text, context=context, **options)
             if outcome == InjectionOutcome.FAILED:
                 log(f"[ERROR] Text injection failed ({len(text)} chars)")
